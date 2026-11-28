@@ -874,8 +874,10 @@ def parse_args():
     p.add_argument("--val_prompts_file", type=str, default="", help="Optional val_prompts.txt to reuse exact prompts")
     p.add_argument("--val_num_prompts", type=int, default=12, help="Number of dataset prompts for validation grid (when --val_prompts_file is unset)")
     p.add_argument("--val_res", type=int, default=512)
-    p.add_argument("--val_every", type=int, default=0, help="Step-based val interval (0 = validate every epoch when --epochs > 0)")
+    p.add_argument("--val_every", type=int, default=0, help="Step-based val interval (0 = disabled)")
+    p.add_argument("--val_every_minutes", type=float, default=60.0, help="Wall-clock minutes between validations (default 60 = every 1 hour; 0 to disable)")
     p.add_argument("--save_every", type=int, default=1, help="Epoch interval (when --epochs > 0) or step interval to save checkpoints")
+    p.add_argument("--save_every_minutes", type=float, default=60.0, help="Wall-clock minutes between checkpoints (default 60 = every 1 hour; 0 to disable)")
     p.add_argument("--val_steps", type=int, default=24)
     p.add_argument("--val_cfg", type=float, default=3.5)
     p.add_argument("--out_dir", type=str, default="./outputs/hdm_flux2_anima_poc")
@@ -1082,6 +1084,47 @@ def main():
                 use_cuda=(device.type == "cuda"),
             )
 
+    last_val_t = time.time()
+    last_save_t = time.time()
+
+    def _save_ckpt(tag: str, epoch_idx: int, step_idx: int):
+        nonlocal last_save_t
+        clean_sd = clean_state_dict(model.state_dict())
+        latest_path = out_dir / "hdm_flux2_latest.safetensors"
+        latest_tmp = out_dir / "hdm_flux2_latest.safetensors.tmp"
+        save_file(clean_sd, str(latest_tmp))
+        os.replace(latest_tmp, latest_path)
+
+        tag_path = out_dir / f"hdm_flux2_{tag}.safetensors"
+        tag_tmp = out_dir / f"hdm_flux2_{tag}.safetensors.tmp"
+        save_file(clean_sd, str(tag_tmp))
+        os.replace(tag_tmp, tag_path)
+
+        state_tmp = out_dir / "train_state.json.tmp"
+        state_tmp.write_text(
+            json.dumps({"epoch": epoch_idx, "step": step_idx, "tag": tag, "latest": latest_path.name}, indent=2),
+            encoding="utf-8",
+        )
+        os.replace(state_tmp, out_dir / "train_state.json")
+        last_save_t = time.time()
+        print(f"[ckpt] Saved {tag_path.name} & hdm_flux2_latest.safetensors (epoch={epoch_idx}, step={step_idx})", flush=True)
+
+    def _do_val(tag_num: int, caption: str, wb_step: int, extra_log: dict | None = None):
+        nonlocal last_val_t
+        g_path = run_validation(
+            model, text_encoder, tokenizer, vae, bn_mean, bn_std,
+            out_dir, tag_num, device, amp_dtype,
+            prompts=val_prompts, resolution=args.val_res,
+            num_steps=args.val_steps, cfg_scale=args.val_cfg, seed=args.seed,
+        )
+        if wb is not None:
+            import wandb
+            payload = {"val/grid": wandb.Image(str(g_path), caption=caption)}
+            if extra_log:
+                payload.update(extra_log)
+            wb.log(payload, step=wb_step)
+        last_val_t = time.time()
+
     if args.epochs > 0:
         if store is not None:
             n_ep_batches = store.epoch_num_batches(args.batch_size)
@@ -1152,44 +1195,40 @@ def main():
                     step_fm = 0.0
                     step_neg = 0.0
 
-                    if args.val_every > 0 and global_step % args.val_every == 0:
-                        g_path = run_validation(
-                            model, text_encoder, tokenizer, vae, bn_mean, bn_std,
-                            out_dir, global_step, device, amp_dtype,
-                            prompts=val_prompts, resolution=args.val_res,
-                            num_steps=args.val_steps, cfg_scale=args.val_cfg, seed=args.seed,
-                        )
-                        if wb is not None:
-                            import wandb
-                            wb.log({"val/grid": wandb.Image(str(g_path), caption=f"FLUX.2 Step {global_step}")}, step=global_step)
+                    now = time.time()
+                    val_due = (args.val_every > 0 and global_step % args.val_every == 0) or (
+                        args.val_every_minutes > 0 and (now - last_val_t) >= args.val_every_minutes * 60.0
+                    )
+                    if val_due:
+                        _do_val(global_step, f"FLUX.2 Ep{epoch} Step {global_step}", global_step)
+
+                    save_due = args.save_every_minutes > 0 and (time.time() - last_save_t) >= args.save_every_minutes * 60.0
+                    if save_due:
+                        _save_ckpt(f"step_{global_step:06d}", epoch, global_step)
 
             ep_dt = time.time() - ep_t0
             mean_ep = sum(ep_losses) / max(1, len(ep_losses))
             mean_ep_fm = sum(ep_fm_losses) / max(1, len(ep_fm_losses))
             print(f"=== Epoch {epoch}/{args.epochs} DONE ({ep_dt:.1f}s) | mean_fm={mean_ep_fm:.4f} | mean_dfm={mean_ep:.4f} | ema_fm={ema_fm:.4f} | step={global_step} ===", flush=True)
-            g_path = run_validation(
-                model, text_encoder, tokenizer, vae, bn_mean, bn_std,
-                out_dir, epoch, device, amp_dtype,
-                prompts=val_prompts, resolution=args.val_res,
-                num_steps=args.val_steps, cfg_scale=args.val_cfg, seed=args.seed,
+            _do_val(
+                epoch,
+                f"FLUX.2 Epoch {epoch}",
+                global_step,
+                extra_log={
+                    "epoch/mean_loss": mean_ep,
+                    "epoch/mean_fm_loss": mean_ep_fm,
+                    "epoch/ema_loss": ema_fm,
+                    "epoch/time_sec": ep_dt,
+                    "epoch": epoch,
+                },
             )
-            if wb is not None:
-                import wandb
-                wb.log(
-                    {
-                        "epoch/mean_loss": mean_ep,
-                        "epoch/mean_fm_loss": mean_ep_fm,
-                        "epoch/ema_loss": ema_fm,
-                        "epoch/time_sec": ep_dt,
-                        "epoch": epoch,
-                        "val/grid": wandb.Image(str(g_path), caption=f"FLUX.2 Epoch {epoch}"),
-                    },
-                    step=global_step,
-                )
-            clean_sd = clean_state_dict(model.state_dict())
-            save_file(clean_sd, str(out_dir / "hdm_flux2_latest.safetensors"))
             if args.save_every > 0 and (epoch % args.save_every == 0 or epoch == args.epochs):
-                save_file(clean_sd, str(out_dir / f"hdm_flux2_epoch_{epoch:03d}.safetensors"))
+                _save_ckpt(f"epoch_{epoch:03d}", epoch, global_step)
+            else:
+                clean_sd = clean_state_dict(model.state_dict())
+                latest_tmp = out_dir / "hdm_flux2_latest.safetensors.tmp"
+                save_file(clean_sd, str(latest_tmp))
+                os.replace(latest_tmp, out_dir / "hdm_flux2_latest.safetensors")
     else:
         data_iter = store.iter_batches(args.batch_size, tag_dropout=args.tag_dropout, seed=args.seed) if store is not None else stream_iter
         assert args.steps > 0, "Specify --epochs > 0 or --steps > 0"
@@ -1233,21 +1272,18 @@ def main():
                     step=step,
                 )
 
-            if args.val_every > 0 and step % args.val_every == 0:
-                g_path = run_validation(
-                    model, text_encoder, tokenizer, vae, bn_mean, bn_std,
-                    out_dir, step, device, amp_dtype,
-                    prompts=val_prompts, resolution=args.val_res,
-                    num_steps=args.val_steps, cfg_scale=args.val_cfg, seed=args.seed,
-                )
-                if wb is not None:
-                    import wandb
-                    wb.log({"val/grid": wandb.Image(str(g_path), caption=f"FLUX.2 PoC Step {step}")}, step=step)
+            now = time.time()
+            val_due = (args.val_every > 0 and step % args.val_every == 0) or (
+                args.val_every_minutes > 0 and (now - last_val_t) >= args.val_every_minutes * 60.0
+            )
+            if val_due:
+                _do_val(step, f"FLUX.2 PoC Step {step}", step)
 
-            if args.save_every > 0 and step % args.save_every == 0:
-                clean_sd = clean_state_dict(model.state_dict())
-                save_file(clean_sd, str(out_dir / "hdm_flux2_latest.safetensors"))
-                save_file(clean_sd, str(out_dir / f"hdm_flux2_step_{step:05d}.safetensors"))
+            save_due = (args.save_every > 0 and step % args.save_every == 0) or (
+                args.save_every_minutes > 0 and (time.time() - last_save_t) >= args.save_every_minutes * 60.0
+            )
+            if save_due:
+                _save_ckpt(f"step_{step:06d}", 0, step)
 
     save_file(clean_state_dict(model.state_dict()), str(out_dir / "hdm_flux2_final.safetensors"))
     print(f"Done in {time.time() - t0:.1f}s! Checkpoints & grids in {out_dir}", flush=True)
