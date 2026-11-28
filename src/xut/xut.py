@@ -324,9 +324,11 @@ class XUDiT(nn.Module):
         )
 
         self.use_tread = False
+        self.tread_grid_size = 0
         if tread_config is not None:
             self.use_tread = True
             self.dropout_ratio = tread_config["dropout_ratio"]
+            self.tread_grid_size = int(tread_config.get("grid_size", 0))
             self.prev_tread_trns = TBackBone(
                 dim,
                 None if concat_ctx else ctx_dim,
@@ -447,6 +449,60 @@ class XUDiT(nn.Module):
                 self.post_tread_trns.blocks[i] = torch.compile(blk, mode=mode, dynamic=dynamic)
         return self
 
+    @staticmethod
+    def _stratified_grid_tread_indices(
+        n: int,
+        grid_h: int,
+        grid_w: int,
+        rate: float,
+        grid_size: int,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        Stratified `grid_size x grid_size` grid token drop:
+        Partitions the 2D token grid into `g x g` cells (plus exact edge strips when
+        `grid_h` or `grid_w` is not divisible by `g`, e.g. 32x42) and keeps a uniform
+        random fraction `1 - rate` inside EVERY cell so no large blind holes form.
+        Zero CPU-GPU syncs and exact disjoint partition of `[0, grid_h * grid_w)`.
+        """
+        g = grid_size
+        idx2d = torch.arange(grid_h * grid_w, device=device, dtype=torch.long).view(grid_h, grid_w)
+        bh, rh = divmod(grid_h, g)
+        bw, rw = divmod(grid_w, g)
+
+        def _sample_region(region: torch.Tensor, ch: int, cw: int) -> tuple[torch.Tensor, torch.Tensor]:
+            nr = region.size(0) // ch
+            nc = region.size(1) // cw
+            cell_size = ch * cw
+            cells = region.view(nr, ch, nc, cw).permute(0, 2, 1, 3).reshape(nr * nc, cell_size)
+            k_keep = max(1, cell_size - int(round(cell_size * rate)))
+            perm = torch.rand(n, nr * nc, cell_size, device=device).argsort(dim=-1)
+            shuf = torch.gather(cells.unsqueeze(0).expand(n, -1, -1), 2, perm)
+            return shuf[:, :, :k_keep].reshape(n, -1), shuf[:, :, k_keep:].reshape(n, -1)
+
+        if rh == 0 and rw == 0:
+            return _sample_region(idx2d, g, g)
+
+        keeps: list[torch.Tensor] = []
+        drops: list[torch.Tensor] = []
+        if bh > 0 and bw > 0:
+            k, d = _sample_region(idx2d[: bh * g, : bw * g], g, g)
+            keeps.append(k)
+            drops.append(d)
+        if bh > 0 and rw > 0:
+            k, d = _sample_region(idx2d[: bh * g, bw * g :], g, rw)
+            keeps.append(k)
+            drops.append(d)
+        if rh > 0 and bw > 0:
+            k, d = _sample_region(idx2d[bh * g :, : bw * g], rh, g)
+            keeps.append(k)
+            drops.append(d)
+        if rh > 0 and rw > 0:
+            k, d = _sample_region(idx2d[bh * g :, bw * g :], rh, rw)
+            keeps.append(k)
+            drops.append(d)
+        return torch.cat(keeps, dim=1), torch.cat(drops, dim=1)
+
     def forward(
         self,
         x,
@@ -526,12 +582,20 @@ class XUDiT(nn.Module):
             )
             rate = tread_rate if tread_rate is not None else (self.dropout_ratio if self.training else 0.0)
             if rate and rate > 0.0:
-                xt_selection_length = length - int(length * rate)
                 d = x.size(2)
-                # Static-shape batched permutation on GPU (zero CPU-GPU sync & torch.compile safe)
-                perm = torch.rand(n, length, device=x.device).argsort(dim=1)
-                keep_img = perm[:, :xt_selection_length]
-                drop_img = perm[:, xt_selection_length:]
+                grid_h = h // self.patch_size
+                grid_w = w // self.patch_size
+                if self.tread_grid_size > 1 and grid_h * grid_w == length and grid_h >= self.tread_grid_size and grid_w >= self.tread_grid_size:
+                    keep_img, drop_img = self._stratified_grid_tread_indices(
+                        n, grid_h, grid_w, float(rate), self.tread_grid_size, x.device
+                    )
+                    xt_selection_length = keep_img.size(1)
+                else:
+                    xt_selection_length = length - int(length * rate)
+                    # Static-shape batched permutation on GPU (zero CPU-GPU sync & torch.compile safe)
+                    perm = torch.rand(n, length, device=x.device).argsort(dim=1)
+                    keep_img = perm[:, :xt_selection_length]
+                    drop_img = perm[:, xt_selection_length:]
 
                 if self.ctx_proj is not None:
                     ctx_idx = torch.arange(length, full_length, device=x.device).unsqueeze(0).expand(n, -1)

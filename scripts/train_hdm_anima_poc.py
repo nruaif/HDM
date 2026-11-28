@@ -56,6 +56,7 @@ from transformers import AutoTokenizer, Qwen3Model
 import xut.env
 xut.env.TORCH_COMPILE = False
 from xut.modules.axial_rope import make_axial_pos_no_cache
+from xut.optim import CautiousAdamW
 from xut.xut import XUDiT
 
 
@@ -361,8 +362,14 @@ def load_hdm_sdxl(hdm_repo: str, device: torch.device, grad_ckpt: str | bool = "
     return model.to(device)
 
 
-def build_mup_optimizer(model: nn.Module, base_lr: float, weight_decay: float = 0.01, use_cuda: bool = True) -> torch.optim.Optimizer:
-    param_groups = []
+def build_mup_optimizer(
+    model: nn.Module,
+    base_lr: float,
+    weight_decay: float = 0.01,
+    use_cuda: bool = True,
+    cautious_wd: bool = True,
+) -> torch.optim.Optimizer:
+    grouped: dict[tuple[float, float], list[torch.nn.Parameter]] = defaultdict(list)
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
@@ -372,13 +379,15 @@ def build_mup_optimizer(model: nn.Module, base_lr: float, weight_decay: float = 
             fan_in = math.prod(param.shape[1:])
         else:
             fan_in = param.shape[1]
-        param_groups.append(
-            {
-                "params": [param],
-                "lr": base_lr / fan_in,
-                "weight_decay": 0.0 if param.ndim < 2 else weight_decay,
-            }
-        )
+        eff_lr = base_lr / fan_in
+        eff_wd = 0.0 if param.ndim < 2 else weight_decay
+        grouped[(eff_lr, eff_wd)].append(param)
+    param_groups = [
+        {"params": ps, "lr": lr_v, "weight_decay": wd_v}
+        for (lr_v, wd_v), ps in grouped.items()
+    ]
+    if cautious_wd:
+        return CautiousAdamW(param_groups, lr=base_lr, betas=(0.9, 0.98), foreach=use_cuda)
     return torch.optim.AdamW(param_groups, lr=base_lr, betas=(0.9, 0.98), fused=use_cuda)
 
 
@@ -397,7 +406,7 @@ def run_validation(
     prompts: list[str] | None = None,
     num_steps: int = 24,
     cfg_scale: float = 3.5,
-    tread_gamma2: float = 0.25,
+    tread_gamma2: float = 0.5,
     seed: int = 42,
 ):
     model.eval()
@@ -459,6 +468,9 @@ def parse_args():
     p.add_argument("--lr", type=float, default=0.05, help="muP LR (divides by fan_in)")
     p.add_argument("--grad_clip", type=float, default=1.0)
     p.add_argument("--tread_rate", type=float, default=0.5)
+    p.add_argument("--tread_grid_size", type=int, default=4, help="Stratified NxN grid drop for TREAD (4 = 4x4 stratified; 0 = pure random)")
+    p.add_argument("--cautious_wd", action="store_true", default=True, help="Use Cautious Weight Decay (CWD, arXiv:2510.12402v2)")
+    p.add_argument("--no_cautious_wd", dest="cautious_wd", action="store_false")
     p.add_argument("--delta_fm_lambda", type=float, default=0.05, help="Contrastive Flow Matching (DeltaFM, arXiv:2506.05350) weight (0.0 to disable)")
     p.add_argument("--resume", type=str, default="", help="Optional .safetensors checkpoint path to resume weights from")
     p.add_argument("--start_epoch", type=int, default=1, help="Starting epoch index when resuming (e.g. 2 after epoch 1)")
@@ -471,6 +483,7 @@ def parse_args():
     p.add_argument("--save_every", type=int, default=1, help="Epoch interval (when --epochs>0) or step interval to save checkpoints")
     p.add_argument("--val_steps", type=int, default=24)
     p.add_argument("--val_cfg", type=float, default=3.5)
+    p.add_argument("--val_tread_gamma2", type=float, default=0.5, help="Uncond TREAD drop ratio for validation auto-guidance")
     p.add_argument("--val_num_prompts", type=int, default=12, help="Number of dataset prompts for validation grid")
     p.add_argument("--wandb_project", type=str, default="", help="W&B project name (empty = disabled)")
     p.add_argument("--wandb_run_name", type=str, default="")
@@ -543,6 +556,8 @@ def main():
     model = load_hdm_sdxl(args.hdm_repo, device=device, grad_ckpt=grad_ckpt, resume_path=args.resume)
     if getattr(model, "use_tread", False):
         model.dropout_ratio = args.tread_rate
+        model.tread_grid_size = args.tread_grid_size
+        print(f"[tread] dropout_ratio={model.dropout_ratio} | grid_size={model.tread_grid_size}x{model.tread_grid_size} (stratified)" if model.tread_grid_size > 1 else f"[tread] dropout_ratio={model.dropout_ratio} | random", flush=True)
     if args.compile and device.type == "cuda":
         print("Compiling XUDiT blocks (dynamic=True)...", flush=True)
         model.compile_blocks(mode="default", dynamic=True)
@@ -553,12 +568,13 @@ def main():
 
     # Step 0 baseline validation (skip when resuming past epoch 1)
     if not args.resume and args.start_epoch <= 1:
-        g0 = run_validation(model, text_encoder, tokenizer, vae, mean, std, out_dir, 0, device, amp_dtype, prompts=val_prompts, num_steps=args.val_steps, cfg_scale=args.val_cfg, seed=args.seed)
+        g0 = run_validation(model, text_encoder, tokenizer, vae, mean, std, out_dir, 0, device, amp_dtype, prompts=val_prompts, num_steps=args.val_steps, cfg_scale=args.val_cfg, tread_gamma2=args.val_tread_gamma2, seed=args.seed)
         if wb is not None:
             import wandb
             wb.log({"val/grid": wandb.Image(str(g0), caption="Step 0 (baseline)"), "epoch": 0}, step=0)
 
-    optimizer = build_mup_optimizer(model, base_lr=args.lr, use_cuda=(device.type == "cuda"))
+    optimizer = build_mup_optimizer(model, base_lr=args.lr, use_cuda=(device.type == "cuda"), cautious_wd=args.cautious_wd)
+    print(f"[optim] {'CautiousAdamW (CWD, arXiv:2510.12402v2)' if args.cautious_wd else 'AdamW'} | muP base_lr={args.lr} | groups={len(optimizer.param_groups)}", flush=True)
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and amp_dtype == torch.float16))
 
     # 3. Fast Training Loop (Epoch-based when --epochs > 0, else Step-based)
@@ -656,7 +672,7 @@ def main():
                     step_fm = 0.0
                     step_neg = 0.0
                     if args.val_every > 0 and global_step % args.val_every == 0:
-                        g_path = run_validation(model, text_encoder, tokenizer, vae, mean, std, out_dir, global_step, device, amp_dtype, prompts=val_prompts, num_steps=args.val_steps, cfg_scale=args.val_cfg, seed=args.seed)
+                        g_path = run_validation(model, text_encoder, tokenizer, vae, mean, std, out_dir, global_step, device, amp_dtype, prompts=val_prompts, num_steps=args.val_steps, cfg_scale=args.val_cfg, tread_gamma2=args.val_tread_gamma2, seed=args.seed)
                         if wb is not None:
                             import wandb
                             wb.log({"val/grid": wandb.Image(str(g_path), caption=f"Step {global_step}")}, step=global_step)
@@ -665,7 +681,7 @@ def main():
             mean_ep = sum(ep_losses) / max(1, len(ep_losses))
             mean_ep_fm = sum(ep_fm_losses) / max(1, len(ep_fm_losses))
             print(f"=== Epoch {epoch}/{args.epochs} DONE ({ep_dt:.1f}s) | mean_fm={mean_ep_fm:.4f} | mean_dfm={mean_ep:.4f} | ema_fm={ema_fm_loss:.4f} | step={global_step} ===", flush=True)
-            g_path = run_validation(model, text_encoder, tokenizer, vae, mean, std, out_dir, epoch, device, amp_dtype, prompts=val_prompts, num_steps=args.val_steps, cfg_scale=args.val_cfg, seed=args.seed)
+            g_path = run_validation(model, text_encoder, tokenizer, vae, mean, std, out_dir, epoch, device, amp_dtype, prompts=val_prompts, num_steps=args.val_steps, cfg_scale=args.val_cfg, tread_gamma2=args.val_tread_gamma2, seed=args.seed)
             if wb is not None:
                 import wandb
                 wb.log(
