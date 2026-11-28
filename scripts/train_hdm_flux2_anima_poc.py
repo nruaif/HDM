@@ -781,17 +781,19 @@ def run_validation(
     model.eval()
     prompts = prompts or VAL_PROMPTS
     neg_prompts = [VAL_NEG_PROMPT] * len(prompts)
-    pos_tok = tokenizer(prompts, padding="longest", truncation=True, max_length=128, return_tensors="pt")
-    neg_tok = tokenizer(neg_prompts, padding="longest", truncation=True, max_length=128, return_tensors="pt")
+    pos_tok = tokenizer(prompts, padding="longest", pad_to_multiple_of=8, truncation=True, max_length=128, return_tensors="pt")
+    neg_tok = tokenizer(neg_prompts, padding="longest", pad_to_multiple_of=8, truncation=True, max_length=128, return_tensors="pt")
 
     with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
         pos_emb = text_encoder(
             input_ids=pos_tok.input_ids.to(device),
             attention_mask=pos_tok.attention_mask.to(device),
+            use_cache=False,
         ).last_hidden_state
         neg_emb = text_encoder(
             input_ids=neg_tok.input_ids.to(device),
             attention_mask=neg_tok.attention_mask.to(device),
+            use_cache=False,
         ).last_hidden_state
 
     lat_h, lat_w = resolution // 16, resolution // 16
@@ -878,6 +880,9 @@ def parse_args():
     p.add_argument("--grad_ckpt", type=str, default="auto", choices=["auto", "true", "half", "false"])
     p.add_argument("--compile", action="store_true", default=True)
     p.add_argument("--no_compile", dest="compile", action="store_false")
+    p.add_argument("--compile_te", action="store_true", default=True, help="torch.compile(text_encoder, dynamic=True) for faster Qwen3-0.6B encoding")
+    p.add_argument("--no_compile_te", dest="compile_te", action="store_false")
+    p.add_argument("--log_every", type=int, default=25, help="Steps between GPU->CPU loss syncs (higher = fewer CUDA sync stalls)")
     p.add_argument("--resume", type=str, default="", help="Optional FLUX.2-adapted .safetensors checkpoint to resume")
     p.add_argument("--val_prompts_file", type=str, default="", help="Optional val_prompts.txt to reuse exact prompts")
     p.add_argument("--val_num_prompts", type=int, default=12, help="Number of dataset prompts for validation grid (when --val_prompts_file is unset)")
@@ -993,6 +998,11 @@ def main():
     text_encoder = Qwen3Model.from_pretrained(
         args.hdm_repo, subfolder="text_encoder", torch_dtype=amp_dtype
     ).to(device).eval().requires_grad_(False)
+    if args.compile_te and device.type == "cuda":
+        from torch import _dynamo
+        _dynamo.config.cache_size_limit = max(getattr(_dynamo.config, "cache_size_limit", 8), 64)
+        print("Compiling Qwen3-0.6B text encoder (dynamic=True, use_cache=False)...", flush=True)
+        text_encoder = torch.compile(text_encoder, mode="default", dynamic=True)
 
     model = load_hdm_for_flux2(args.hdm_repo, device=device, grad_ckpt=grad_ckpt, resume_path=args.resume)
     if getattr(model, "use_tread", False):
@@ -1040,8 +1050,73 @@ def main():
     ema_fm = None
     ema_tot = None
     t0 = time.time()
+    pin_h2d = device.type == "cuda"
+    zero_gpu = torch.zeros((), device=device, dtype=torch.float32)
+    tok_lock = threading.Lock()
 
-    def _micro_step(batch_x, captions, hw_px, log_ar, use_dfm: bool, scale_loss: float):
+    def _async_tokenize_prefetch(batch_iter, max_prefetch: int = 4):
+        """
+        Overlap CPU batch indexing, caption CFG-dropout, Qwen3 tokenization, and
+        pinned-memory staging on a background thread so the GPU never stalls on CPU work.
+        """
+        q: queue.Queue = queue.Queue(maxsize=max_prefetch)
+        stop_ev = threading.Event()
+        sentinel = object()
+
+        def _producer():
+            try:
+                for batch_x, captions, hw_px, log_ar in batch_iter:
+                    if stop_ev.is_set():
+                        break
+                    captions_drop = ["" if random.random() < 0.1 else c for c in captions]
+                    with tok_lock:
+                        toks = tokenizer(
+                            captions_drop,
+                            padding="longest",
+                            pad_to_multiple_of=8,
+                            truncation=True,
+                            max_length=args.max_ctx_len,
+                            return_tensors="pt",
+                        )
+                    inp_ids = toks.input_ids
+                    attn_m = toks.attention_mask
+                    if pin_h2d:
+                        batch_x = batch_x.pin_memory()
+                        inp_ids = inp_ids.pin_memory()
+                        attn_m = attn_m.pin_memory()
+                    item = (batch_x, inp_ids, attn_m, hw_px, log_ar)
+                    while not stop_ev.is_set():
+                        try:
+                            q.put(item, timeout=0.2)
+                            break
+                        except queue.Full:
+                            continue
+            except Exception as exc:
+                q.put(exc)
+            finally:
+                while True:
+                    try:
+                        q.put(sentinel, timeout=0.2)
+                        break
+                    except queue.Full:
+                        if stop_ev.is_set():
+                            break
+
+        th = threading.Thread(target=_producer, daemon=True)
+        th.start()
+        try:
+            while True:
+                item = q.get()
+                if item is sentinel:
+                    break
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+        finally:
+            stop_ev.set()
+
+    def _micro_step(batch_x, input_ids, attention_mask, hw_px, log_ar, use_dfm: bool, scale_loss: float):
+        """Runs 1 micro-batch with ZERO GPU->CPU .item() syncs; returns detached GPU scalar tensors."""
         h_px, w_px = hw_px
         b = batch_x.shape[0]
         if use_cache:
@@ -1051,12 +1126,11 @@ def main():
             with torch.no_grad(), torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
                 latents = encode_flux2(vae, imgs, bn_mean, bn_std, sample_mode="sample", chunk_size=args.vae_chunk_size)
 
-        captions_drop = ["" if random.random() < 0.1 else c for c in captions]
-        toks = tokenizer(captions_drop, padding="longest", truncation=True, max_length=args.max_ctx_len, return_tensors="pt")
         with torch.no_grad(), torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
             ctx = text_encoder(
-                input_ids=toks.input_ids.to(device, non_blocking=True),
-                attention_mask=toks.attention_mask.to(device, non_blocking=True),
+                input_ids=input_ids.to(device, non_blocking=True),
+                attention_mask=attention_mask.to(device, non_blocking=True),
+                use_cache=False,
             ).last_hidden_state
 
         pos_map = get_pos_map(h_px, w_px, b)
@@ -1076,13 +1150,13 @@ def main():
             neg_idx = (torch.arange(b, device=device) + torch.randint(1, b, (b,), device=device)) % b
             neg_loss = F.mse_loss(pred_f, target[neg_idx])
             loss = (fm_loss - args.delta_fm_lambda * neg_loss) * scale_loss
-            neg_val = float(neg_loss.item()) * scale_loss
+            neg_t = neg_loss.detach() * scale_loss
         else:
             loss = fm_loss * scale_loss
-            neg_val = 0.0
+            neg_t = zero_gpu
 
         scaler.scale(loss).backward()
-        return float(loss.item()), float(fm_loss.item()) * scale_loss, neg_val
+        return loss.detach(), fm_loss.detach() * scale_loss, neg_t
 
     def _maybe_unfreeze(next_opt_step: int):
         nonlocal in_warmup, optimizer
@@ -1125,13 +1199,14 @@ def main():
 
     def _do_val(tag_num: int, caption: str, wb_step: int, extra_log: dict | None = None):
         nonlocal last_val_t
-        g_path = run_validation(
-            model, text_encoder, tokenizer, vae, bn_mean, bn_std,
-            out_dir, tag_num, device, amp_dtype,
-            prompts=val_prompts, resolution=args.val_res,
-            num_steps=args.val_steps, cfg_scale=args.val_cfg,
-            tread_gamma2=args.val_tread_gamma2, seed=args.seed,
-        )
+        with tok_lock:
+            g_path = run_validation(
+                model, text_encoder, tokenizer, vae, bn_mean, bn_std,
+                out_dir, tag_num, device, amp_dtype,
+                prompts=val_prompts, resolution=args.val_res,
+                num_steps=args.val_steps, cfg_scale=args.val_cfg,
+                tread_gamma2=args.val_tread_gamma2, seed=args.seed,
+            )
         if wb is not None:
             import wandb
             payload = {"val/grid": wandb.Image(str(g_path), caption=caption)}
@@ -1140,6 +1215,7 @@ def main():
             wb.log(payload, step=wb_step)
         last_val_t = time.time()
 
+    log_every = max(1, args.log_every)
     if args.epochs > 0:
         if store is not None:
             n_ep_batches = store.epoch_num_batches(args.batch_size)
@@ -1151,28 +1227,34 @@ def main():
 
         for epoch in range(args.start_epoch, args.epochs + 1):
             ep_t0 = time.time()
-            ep_losses = []
-            ep_fm_losses = []
+            ep_tot_sum = torch.zeros((), device=device, dtype=torch.float32)
+            ep_fm_sum = torch.zeros((), device=device, dtype=torch.float32)
+            ep_step_cnt = 0
+            win_tot_sum = torch.zeros((), device=device, dtype=torch.float32)
+            win_fm_sum = torch.zeros((), device=device, dtype=torch.float32)
+            win_neg_sum = torch.zeros((), device=device, dtype=torch.float32)
+            win_cnt = 0
+
             optimizer.zero_grad(set_to_none=True)
             accum_cnt = 0
-            step_tot = 0.0
-            step_fm = 0.0
-            step_neg = 0.0
+            step_tot_t = torch.zeros((), device=device, dtype=torch.float32)
+            step_fm_t = torch.zeros((), device=device, dtype=torch.float32)
+            step_neg_t = torch.zeros((), device=device, dtype=torch.float32)
 
             if store is not None:
-                batch_src = store.iter_epoch_batches(args.batch_size, seed=args.seed + epoch, tag_dropout=args.tag_dropout)
+                raw_src = store.iter_epoch_batches(args.batch_size, seed=args.seed + epoch, tag_dropout=args.tag_dropout)
             else:
-                batch_src = (next(stream_iter) for _ in range(n_ep_batches))
+                raw_src = (next(stream_iter) for _ in range(n_ep_batches))
 
-            pbar = tqdm(batch_src, total=n_ep_batches, desc=f"Epoch {epoch}/{args.epochs}")
-            for batch_x, captions, hw_px, log_ar in pbar:
+            pbar = tqdm(_async_tokenize_prefetch(raw_src), total=n_ep_batches, desc=f"Epoch {epoch}/{args.epochs}")
+            for batch_x, inp_ids, attn_m, hw_px, log_ar in pbar:
                 if accum_cnt == 0:
                     _maybe_unfreeze(global_step + 1)
                 use_dfm = (not in_warmup) and (args.delta_fm_lambda > 0.0)
-                l_tot, l_fm, l_neg = _micro_step(batch_x, captions, hw_px, log_ar, use_dfm=use_dfm, scale_loss=1.0 / args.grad_accum)
-                step_tot += l_tot
-                step_fm += l_fm
-                step_neg += l_neg
+                l_tot, l_fm, l_neg = _micro_step(batch_x, inp_ids, attn_m, hw_px, log_ar, use_dfm=use_dfm, scale_loss=1.0 / args.grad_accum)
+                step_tot_t = step_tot_t + l_tot
+                step_fm_t = step_fm_t + l_fm
+                step_neg_t = step_neg_t + l_neg
                 accum_cnt += 1
 
                 if accum_cnt == args.grad_accum:
@@ -1183,32 +1265,48 @@ def main():
                     optimizer.zero_grad(set_to_none=True)
                     global_step += 1
                     run_steps += 1
-                    ep_losses.append(step_tot)
-                    ep_fm_losses.append(step_fm)
-                    ema_fm = step_fm if ema_fm is None else 0.98 * ema_fm + 0.02 * step_fm
-                    ema_tot = step_tot if ema_tot is None else 0.98 * ema_tot + 0.02 * step_tot
-                    img_s = (run_steps * args.batch_size * args.grad_accum) / max(1e-3, time.time() - t0)
-                    stage_tag = "warm" if in_warmup else "full"
-                    pbar.set_postfix(st=stage_tag, fm=f"{step_fm:.4f}", ema=f"{ema_fm:.4f}", dfm=f"{step_tot:.4f}")
+                    ep_step_cnt += 1
+                    ep_tot_sum = ep_tot_sum + step_tot_t
+                    ep_fm_sum = ep_fm_sum + step_fm_t
+                    win_tot_sum = win_tot_sum + step_tot_t
+                    win_fm_sum = win_fm_sum + step_fm_t
+                    win_neg_sum = win_neg_sum + step_neg_t
+                    win_cnt += 1
 
-                    if wb is not None and global_step % 50 == 0:
-                        wb.log(
-                            {
-                                "train/fm_loss": step_fm,
-                                "train/loss": step_tot,
-                                "train/contrastive_loss": step_neg,
-                                "train/ema_loss": ema_fm,
-                                "train/ema_total_loss": ema_tot,
-                                "train/epoch": epoch,
-                                "train/img_s": img_s,
-                                "train/stage": 1 if in_warmup else 2,
-                            },
-                            step=global_step,
-                        )
                     accum_cnt = 0
-                    step_tot = 0.0
-                    step_fm = 0.0
-                    step_neg = 0.0
+                    step_tot_t = zero_gpu
+                    step_fm_t = zero_gpu
+                    step_neg_t = zero_gpu
+
+                    # Only sync GPU->CPU every `log_every` steps (zero per-step stall!)
+                    if win_cnt >= log_every or global_step % 50 == 0:
+                        avg_tot = float((win_tot_sum / win_cnt).item())
+                        avg_fm = float((win_fm_sum / win_cnt).item())
+                        avg_neg = float((win_neg_sum / win_cnt).item())
+                        alpha = 1.0 - (0.98 ** win_cnt)
+                        ema_fm = avg_fm if ema_fm is None else (1.0 - alpha) * ema_fm + alpha * avg_fm
+                        ema_tot = avg_tot if ema_tot is None else (1.0 - alpha) * ema_tot + alpha * avg_tot
+                        img_s = (run_steps * args.batch_size * args.grad_accum) / max(1e-3, time.time() - t0)
+                        stage_tag = "warm" if in_warmup else "full"
+                        pbar.set_postfix(st=stage_tag, fm=f"{avg_fm:.4f}", ema=f"{ema_fm:.4f}", dfm=f"{avg_tot:.4f}")
+                        if wb is not None and global_step % 50 == 0:
+                            wb.log(
+                                {
+                                    "train/fm_loss": avg_fm,
+                                    "train/loss": avg_tot,
+                                    "train/contrastive_loss": avg_neg,
+                                    "train/ema_loss": ema_fm,
+                                    "train/ema_total_loss": ema_tot,
+                                    "train/epoch": epoch,
+                                    "train/img_s": img_s,
+                                    "train/stage": 1 if in_warmup else 2,
+                                },
+                                step=global_step,
+                            )
+                        win_tot_sum = zero_gpu
+                        win_fm_sum = zero_gpu
+                        win_neg_sum = zero_gpu
+                        win_cnt = 0
 
                     now = time.time()
                     val_due = (args.val_every > 0 and global_step % args.val_every == 0) or (
@@ -1222,8 +1320,10 @@ def main():
                         _save_ckpt(f"step_{global_step:06d}", epoch, global_step)
 
             ep_dt = time.time() - ep_t0
-            mean_ep = sum(ep_losses) / max(1, len(ep_losses))
-            mean_ep_fm = sum(ep_fm_losses) / max(1, len(ep_fm_losses))
+            mean_ep = float((ep_tot_sum / max(1, ep_step_cnt)).item())
+            mean_ep_fm = float((ep_fm_sum / max(1, ep_step_cnt)).item())
+            if ema_fm is None:
+                ema_fm = mean_ep_fm
             print(f"=== Epoch {epoch}/{args.epochs} DONE ({ep_dt:.1f}s) | mean_fm={mean_ep_fm:.4f} | mean_dfm={mean_ep:.4f} | ema_fm={ema_fm:.4f} | step={global_step} ===", flush=True)
             _do_val(
                 epoch,
@@ -1245,47 +1345,65 @@ def main():
                 save_file(clean_sd, str(latest_tmp))
                 os.replace(latest_tmp, out_dir / "hdm_flux2_latest.safetensors")
     else:
-        data_iter = store.iter_batches(args.batch_size, tag_dropout=args.tag_dropout, seed=args.seed) if store is not None else stream_iter
+        raw_iter = store.iter_batches(args.batch_size, tag_dropout=args.tag_dropout, seed=args.seed) if store is not None else stream_iter
+        data_iter = _async_tokenize_prefetch(raw_iter)
         assert args.steps > 0, "Specify --epochs > 0 or --steps > 0"
+        win_tot_sum = zero_gpu
+        win_fm_sum = zero_gpu
+        win_neg_sum = zero_gpu
+        win_cnt = 0
         pbar = tqdm(range(1, args.steps + 1), desc="HDM-FLUX2 PoC")
         for step in pbar:
             _maybe_unfreeze(step)
             optimizer.zero_grad(set_to_none=True)
-            step_tot = 0.0
-            step_fm = 0.0
-            step_neg = 0.0
+            step_tot_t = zero_gpu
+            step_fm_t = zero_gpu
+            step_neg_t = zero_gpu
             use_dfm = (not in_warmup) and (args.delta_fm_lambda > 0.0)
             for _ in range(args.grad_accum):
-                batch_x, captions, hw_px, log_ar = next(data_iter)
-                l_tot, l_fm, l_neg = _micro_step(batch_x, captions, hw_px, log_ar, use_dfm=use_dfm, scale_loss=1.0 / args.grad_accum)
-                step_tot += l_tot
-                step_fm += l_fm
-                step_neg += l_neg
+                batch_x, inp_ids, attn_m, hw_px, log_ar = next(data_iter)
+                l_tot, l_fm, l_neg = _micro_step(batch_x, inp_ids, attn_m, hw_px, log_ar, use_dfm=use_dfm, scale_loss=1.0 / args.grad_accum)
+                step_tot_t = step_tot_t + l_tot
+                step_fm_t = step_fm_t + l_fm
+                step_neg_t = step_neg_t + l_neg
 
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
             scaler.step(optimizer)
             scaler.update()
 
-            ema_fm = step_fm if ema_fm is None else 0.98 * ema_fm + 0.02 * step_fm
-            ema_tot = step_tot if ema_tot is None else 0.98 * ema_tot + 0.02 * step_tot
-            img_s = (step * args.batch_size * args.grad_accum) / max(1e-3, time.time() - t0)
-            stage_tag = "warm" if in_warmup else "full"
-            pbar.set_postfix(st=stage_tag, fm=f"{step_fm:.4f}", ema=f"{ema_fm:.4f}", img_s=f"{img_s:.1f}")
+            win_tot_sum = win_tot_sum + step_tot_t
+            win_fm_sum = win_fm_sum + step_fm_t
+            win_neg_sum = win_neg_sum + step_neg_t
+            win_cnt += 1
 
-            if wb is not None and step % 25 == 0:
-                wb.log(
-                    {
-                        "train/fm_loss": step_fm,
-                        "train/loss": step_tot,
-                        "train/contrastive_loss": step_neg,
-                        "train/ema_loss": ema_fm,
-                        "train/ema_total_loss": ema_tot,
-                        "train/img_s": img_s,
-                        "train/stage": 1 if in_warmup else 2,
-                    },
-                    step=step,
-                )
+            if win_cnt >= log_every or step == args.steps:
+                avg_tot = float((win_tot_sum / win_cnt).item())
+                avg_fm = float((win_fm_sum / win_cnt).item())
+                avg_neg = float((win_neg_sum / win_cnt).item())
+                alpha = 1.0 - (0.98 ** win_cnt)
+                ema_fm = avg_fm if ema_fm is None else (1.0 - alpha) * ema_fm + alpha * avg_fm
+                ema_tot = avg_tot if ema_tot is None else (1.0 - alpha) * ema_tot + alpha * avg_tot
+                img_s = (step * args.batch_size * args.grad_accum) / max(1e-3, time.time() - t0)
+                stage_tag = "warm" if in_warmup else "full"
+                pbar.set_postfix(st=stage_tag, fm=f"{avg_fm:.4f}", ema=f"{ema_fm:.4f}", img_s=f"{img_s:.1f}")
+                if wb is not None:
+                    wb.log(
+                        {
+                            "train/fm_loss": avg_fm,
+                            "train/loss": avg_tot,
+                            "train/contrastive_loss": avg_neg,
+                            "train/ema_loss": ema_fm,
+                            "train/ema_total_loss": ema_tot,
+                            "train/img_s": img_s,
+                            "train/stage": 1 if in_warmup else 2,
+                        },
+                        step=step,
+                    )
+                win_tot_sum = zero_gpu
+                win_fm_sum = zero_gpu
+                win_neg_sum = zero_gpu
+                win_cnt = 0
 
             now = time.time()
             val_due = (args.val_every > 0 and step % args.val_every == 0) or (
