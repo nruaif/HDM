@@ -874,7 +874,7 @@ def parse_args():
     p.add_argument("--tread_grid_size", type=int, default=4, help="Stratified NxN grid drop for TREAD (4 = 4x4 stratified; 0 = pure random)")
     p.add_argument("--cautious_wd", action="store_true", default=True, help="Use Cautious Weight Decay (CWD, arXiv:2510.12402v2)")
     p.add_argument("--no_cautious_wd", dest="cautious_wd", action="store_false")
-    p.add_argument("--delta_fm_lambda", type=float, default=0.05, help="Contrastive Flow Matching (DeltaFM) weight after patch warmup (0 to disable)")
+    p.add_argument("--delta_fm_lambda", type=float, default=0.0, help="Contrastive Flow Matching (DeltaFM) weight after patch warmup (0.0 = disabled; try 0.05 to enable)")
     p.add_argument("--tag_dropout", type=float, default=0.1)
     p.add_argument("--max_ctx_len", type=int, default=128)
     p.add_argument("--grad_ckpt", type=str, default="auto", choices=["auto", "true", "half", "false"])
