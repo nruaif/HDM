@@ -94,6 +94,7 @@ class TagPLEEmbedder(nn.Module):
         dim: int = 1024,
         d_ple: int = 256,
         d_base: int = 256,
+        sparse: bool = False,
     ):
         super().__init__()
         self.vocab_size = vocab_size
@@ -101,10 +102,11 @@ class TagPLEEmbedder(nn.Module):
         self.dim = dim
         self.d_ple = d_ple
         self.d_base = d_base
+        self.sparse = sparse
 
-        self.base_emb = nn.Embedding(vocab_size, d_base, padding_idx=0)
+        self.base_emb = nn.Embedding(vocab_size, d_base, padding_idx=0, sparse=sparse)
         self.in_proj = nn.Linear(d_base, dim, bias=False)
-        self.ple_emb = nn.Embedding(vocab_size, num_layers * d_ple, padding_idx=0)
+        self.ple_emb = nn.Embedding(vocab_size, num_layers * d_ple, padding_idx=0, sparse=sparse)
         self.per_layer_model_proj = nn.Linear(d_base, num_layers * d_ple, bias=False)
         self.ple_norm = _FusedRMSNorm(d_ple)
         self.injectors = nn.ModuleList([TagPLEInjector(dim, d_ple) for _ in range(num_layers)])

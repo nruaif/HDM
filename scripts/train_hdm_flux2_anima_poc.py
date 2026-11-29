@@ -950,6 +950,13 @@ def load_hdm_for_flux2(
     return model.to(device)
 
 
+def get_sparse_ple_params(model: nn.Module) -> list[torch.nn.Parameter]:
+    tag_ple = getattr(model, "tag_ple", None)
+    if tag_ple is None or not getattr(tag_ple, "sparse", False):
+        return []
+    return [p for p in (tag_ple.base_emb.weight, tag_ple.ple_emb.weight) if p.requires_grad]
+
+
 def build_mup_optimizer(
     model: nn.Module,
     base_lr: float,
@@ -957,11 +964,14 @@ def build_mup_optimizer(
     weight_decay: float = 0.01,
     use_cuda: bool = True,
     cautious_wd: bool = True,
+    exclude_param_ids: set[int] | None = None,
 ) -> torch.optim.Optimizer:
     # Group parameters by (effective_lr, effective_wd) so CautiousAdamW's _foreach_* vectorization runs at peak speed
     grouped: dict[tuple[float, float], list[torch.nn.Parameter]] = defaultdict(list)
     for name, param in model.named_parameters():
         if not param.requires_grad:
+            continue
+        if exclude_param_ids and id(param) in exclude_param_ids:
             continue
         if "tag_ple.base_emb" in name or "tag_ple.ple_emb" in name:
             # Sparse-hit tag lookup tables: width-independent embedding LR & zero weight decay
@@ -1205,6 +1215,7 @@ def parse_args():
     p.add_argument("--tag_ple_dim", type=int, default=256, help="Per-layer tag embedding dimension d_ple (256 = Gemma 4 E2B)")
     p.add_argument("--tag_ple_base_dim", type=int, default=256, help="Shared base tag embedding dimension d_base")
     p.add_argument("--tag_ple_max_tags", type=int, default=64, help="Max unordered Danbooru tag tokens concatenated per sample")
+    p.add_argument("--tag_ple_mask", action="store_true", default=False, help="Apply strict -inf attention mask to <pad> tag slots (disables FlashAttention-2; default False keeps FlashAttention-2 like Qwen3)")
     p.add_argument("--tag_vocab", type=str, default="", help="Optional local vocab.tsv or .json path for Tag PLE")
     p.add_argument("--tag_vocab_repo", type=str, default="Shio-Koube/danbooru2026-tags-uint32", help="HF dataset repo containing danbooru2026_tags_uint32.tar.zst (vocab.tsv)")
     p.add_argument("--grad_ckpt", type=str, default="auto", choices=["auto", "true", "half", "false"])
@@ -1250,7 +1261,11 @@ def main():
         vram_gb = 0.0
 
     if args.grad_ckpt == "auto":
-        if args.tag_ple:
+        if args.compile and args.activation_memory_budget < 1.0:
+            # Auto-SAC activation_memory_budget handles activation VRAM Pareto-optimally;
+            # avoid stacking manual grad_ckpt="half" on top of it (prevents double recomputation).
+            grad_ckpt = False if vram_gb >= 22.0 else "half"
+        elif args.tag_ple:
             grad_ckpt = False if vram_gb >= 40.0 else ("half" if vram_gb >= 22.0 else True)
         else:
             grad_ckpt = False if vram_gb >= 24.0 else "half"
@@ -1362,11 +1377,14 @@ def main():
         print("Compiling Qwen3-0.6B text encoder (dynamic=True, use_cache=False)...", flush=True)
         text_encoder = torch.compile(text_encoder, mode="default", dynamic=True)
 
+    use_sparse_ple = bool(args.tag_ple and amp_dtype != torch.float16)
     tag_ple_config = (
         {
             "vocab_size": args.tag_ple_vocab_size,
             "d_ple": args.tag_ple_dim,
             "d_base": args.tag_ple_base_dim,
+            "sparse": use_sparse_ple,
+            "use_mask": args.tag_ple_mask,
         }
         if args.tag_ple
         else None
@@ -1427,14 +1445,29 @@ def main():
     in_warmup = (args.warmup_patch_steps > 0) and (not args.resume)
     set_warmup_trainable(model, warmup=in_warmup, num_edge_layers=args.warmup_edge_layers)
 
+    sparse_params = get_sparse_ple_params(model)
+    sparse_ids = {id(p) for p in sparse_params}
+    sparse_optimizer = (
+        torch.optim.SparseAdam(sparse_params, lr=args.lr * 0.01, betas=(0.9, 0.98))
+        if sparse_params
+        else None
+    )
+    dense_params = [p for p in model.parameters() if p.requires_grad and id(p) not in sparse_ids]
+
     optimizer = build_mup_optimizer(
         model,
         base_lr=args.lr,
         patch_lr_mult=args.patch_lr_mult,
         use_cuda=(device.type == "cuda"),
         cautious_wd=args.cautious_wd,
+        exclude_param_ids=sparse_ids,
     )
-    print(f"[optim] {'CautiousAdamW (CWD, arXiv:2510.12402v2)' if args.cautious_wd else 'AdamW'} | muP base_lr={args.lr} | groups={len(optimizer.param_groups)}", flush=True)
+    print(
+        f"[optim] {'CautiousAdamW (CWD, arXiv:2510.12402v2)' if args.cautious_wd else 'AdamW'} | "
+        f"muP base_lr={args.lr} | dense_groups={len(optimizer.param_groups)} | "
+        f"sparse_ple={'SparseAdam (lr=' + f'{args.lr * 0.01:.1e})' if sparse_optimizer is not None else 'off'}",
+        flush=True,
+    )
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and amp_dtype == torch.float16))
 
     model.train()
@@ -1567,7 +1600,7 @@ def main():
         return loss.detach(), fm_loss.detach() * scale_loss, neg_t
 
     def _maybe_unfreeze(next_opt_step: int):
-        nonlocal in_warmup, optimizer
+        nonlocal in_warmup, optimizer, dense_params
         if in_warmup and next_opt_step > args.warmup_patch_steps:
             in_warmup = False
             print(f"\n=== Stage 2: Unfreezing full XUDiT backbone at step {next_opt_step} (DeltaFM lambda={args.delta_fm_lambda}) ===", flush=True)
@@ -1575,12 +1608,14 @@ def main():
             if device.type == "cuda":
                 torch.cuda.empty_cache()
             set_warmup_trainable(model, warmup=False)
+            dense_params = [p for p in model.parameters() if p.requires_grad and id(p) not in sparse_ids]
             optimizer = build_mup_optimizer(
                 model,
                 base_lr=args.lr,
                 patch_lr_mult=args.patch_lr_mult,
                 use_cuda=(device.type == "cuda"),
                 cautious_wd=args.cautious_wd,
+                exclude_param_ids=sparse_ids,
             )
 
     last_val_t = time.time()
@@ -1657,6 +1692,8 @@ def main():
             win_cnt = 0
 
             optimizer.zero_grad(set_to_none=True)
+            if sparse_optimizer is not None:
+                sparse_optimizer.zero_grad(set_to_none=True)
             accum_cnt = 0
             step_tot_t = torch.zeros((), device=device, dtype=torch.float32)
             step_fm_t = torch.zeros((), device=device, dtype=torch.float32)
@@ -1682,10 +1719,14 @@ def main():
 
                 if accum_cnt == args.grad_accum:
                     scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                    torch.nn.utils.clip_grad_norm_(dense_params, args.grad_clip)
                     scaler.step(optimizer)
+                    if sparse_optimizer is not None:
+                        sparse_optimizer.step()
                     scaler.update()
                     optimizer.zero_grad(set_to_none=True)
+                    if sparse_optimizer is not None:
+                        sparse_optimizer.zero_grad(set_to_none=True)
                     global_step += 1
                     run_steps += 1
                     ep_step_cnt += 1
@@ -1779,6 +1820,8 @@ def main():
         for step in pbar:
             _maybe_unfreeze(step)
             optimizer.zero_grad(set_to_none=True)
+            if sparse_optimizer is not None:
+                sparse_optimizer.zero_grad(set_to_none=True)
             step_tot_t = zero_gpu
             step_fm_t = zero_gpu
             step_neg_t = zero_gpu
@@ -1793,8 +1836,10 @@ def main():
                 step_neg_t = step_neg_t + l_neg
 
             scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+            torch.nn.utils.clip_grad_norm_(dense_params, args.grad_clip)
             scaler.step(optimizer)
+            if sparse_optimizer is not None:
+                sparse_optimizer.step()
             scaler.update()
 
             win_tot_sum = win_tot_sum + step_tot_t

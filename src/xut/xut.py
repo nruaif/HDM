@@ -436,14 +436,17 @@ class XUDiT(nn.Module):
             self.num_prev_tread_layers + self.num_backbone_layers + self.num_post_tread_layers
         )
         if tag_ple_config is not None:
+            self.tag_ple_mask = bool(tag_ple_config.get("use_mask", False))
             self.tag_ple = TagPLEEmbedder(
                 vocab_size=int(tag_ple_config.get("vocab_size", 65536)),
                 num_layers=self.total_transformer_layers,
                 dim=dim,
                 d_ple=int(tag_ple_config.get("d_ple", 256)),
                 d_base=int(tag_ple_config.get("d_base", 256)),
+                sparse=bool(tag_ple_config.get("sparse", False)),
             )
         else:
+            self.tag_ple_mask = False
             self.tag_ple = None
 
         self.init_weight()
@@ -637,15 +640,19 @@ class XUDiT(nn.Module):
                     ],
                     dim=1,
                 )
-            # Additive key-padding mask [B, 1, N] (0.0 for valid keys, -inf for <pad> tag keys).
-            tag_key_bias = torch.zeros(n, 1, k_tags, device=x.device, dtype=x.dtype).masked_fill(
-                tag_ids.unsqueeze(1) == 0, float("-inf")
-            )
-            non_tag_len = x.size(1) - k_tags
-            full_x_mask = torch.cat(
-                [torch.zeros(n, 1, non_tag_len, device=x.device, dtype=x.dtype), tag_key_bias],
-                dim=2,
-            )
+            if self.tag_ple_mask:
+                # Optional strict additive key-padding mask [B, 1, N] (disables FlashAttention-2).
+                # Default (use_mask=False) keeps mask=None so all 24 attention layers stay on
+                # FlashAttention-2 while <pad> tag slots stay zero-initialized & un-injected,
+                # matching how XUDiT already handles Qwen3 padding tokens.
+                tag_key_bias = torch.zeros(n, 1, k_tags, device=x.device, dtype=x.dtype).masked_fill(
+                    tag_ids.unsqueeze(1) == 0, float("-inf")
+                )
+                non_tag_len = x.size(1) - k_tags
+                full_x_mask = torch.cat(
+                    [torch.zeros(n, 1, non_tag_len, device=x.device, dtype=x.dtype), tag_key_bias],
+                    dim=2,
+                )
             ple_state_prev = (self.tag_ple.injectors, ple_all, tag_valid, 0, k_tags)
             ple_state_bb = (
                 self.tag_ple.injectors,
