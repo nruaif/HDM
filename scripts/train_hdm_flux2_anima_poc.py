@@ -915,6 +915,14 @@ def load_hdm_for_flux2(
                 f"({len(missing)} keys, zero-init alpha, grad_ckpt={grad_ckpt}).",
                 flush=True,
             )
+        elif tag_ple_config is None and has_ple_in_ckpt:
+            filtered_sd = {k: v for k, v in state_dict.items() if not k.startswith("tag_ple.")}
+            dropped_n = len(state_dict) - len(filtered_sd)
+            model.load_state_dict(filtered_sd, strict=True)
+            print(
+                f"Resumed FLUX.2-adapted HDM-340M from {resume_path} (dropped {dropped_n} Tag PLE keys since --tag_ple is off, grad_ckpt={grad_ckpt}).",
+                flush=True,
+            )
         else:
             model.load_state_dict(state_dict, strict=True)
             print(f"Resumed FLUX.2-adapted HDM-340M from {resume_path} (grad_ckpt={grad_ckpt}).", flush=True)
@@ -1209,7 +1217,7 @@ def parse_args():
     p.add_argument("--delta_fm_lambda", type=float, default=0.0, help="Contrastive Flow Matching (DeltaFM) weight after patch warmup (0.0 = disabled; try 0.05 to enable)")
     p.add_argument("--tag_dropout", type=float, default=0.1)
     p.add_argument("--max_ctx_len", type=int, default=128)
-    p.add_argument("--tag_ple", action="store_true", default=True, help="Enable Gemma-4-E2B Per-Layer Tag Embeddings concatenated into XUDiT alongside Qwen3")
+    p.add_argument("--tag_ple", action="store_true", default=False, help="Enable Gemma-4-E2B Per-Layer Tag Embeddings concatenated into XUDiT alongside Qwen3 (opt-in)")
     p.add_argument("--no_tag_ple", dest="tag_ple", action="store_false")
     p.add_argument("--tag_ple_vocab_size", type=int, default=65536, help="Canonical Danbooru tag vocab size (including <pad>)")
     p.add_argument("--tag_ple_dim", type=int, default=256, help="Per-layer tag embedding dimension d_ple (256 = Gemma 4 E2B)")
@@ -1218,8 +1226,8 @@ def parse_args():
     p.add_argument("--tag_ple_mask", action="store_true", default=False, help="Apply strict -inf attention mask to <pad> tag slots (disables FlashAttention-2; default False keeps FlashAttention-2 like Qwen3)")
     p.add_argument("--tag_vocab", type=str, default="", help="Optional local vocab.tsv or .json path for Tag PLE")
     p.add_argument("--tag_vocab_repo", type=str, default="Shio-Koube/danbooru2026-tags-uint32", help="HF dataset repo containing danbooru2026_tags_uint32.tar.zst (vocab.tsv)")
-    p.add_argument("--grad_ckpt", type=str, default="auto", choices=["auto", "true", "half", "false"])
-    p.add_argument("--activation_memory_budget", type=float, default=0.5, help="PyTorch torch.compile Auto-SAC memory budget in [0.0, 1.0] via torch._functorch.config (0.5 = ~50%% less activation VRAM; 1.0 = off)")
+    p.add_argument("--grad_ckpt", type=str, default="false", choices=["auto", "true", "half", "false"])
+    p.add_argument("--activation_memory_budget", type=float, default=1.0, help="PyTorch torch.compile Auto-SAC memory budget in [0.0, 1.0] via torch._functorch.config (1.0 = off; try 0.5 to halve activation VRAM)")
     p.add_argument("--compile", action="store_true", default=True)
     p.add_argument("--no_compile", dest="compile", action="store_false")
     p.add_argument("--compile_te", action="store_true", default=True, help="torch.compile(text_encoder, dynamic=True) for faster Qwen3-0.6B encoding")
