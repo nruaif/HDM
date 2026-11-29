@@ -127,6 +127,38 @@ def get_flux2_bn_stats(vae: AutoencoderKLFlux2, device: torch.device, dtype: tor
     return bn_mean, bn_std
 
 
+def flux2_train_mu(image_seq_len: int) -> float:
+    """Continuous-time FLUX.2 / FLUX.1 resolution shift mu (0.50 @ 256 -> 1.15 @ 4096 tokens)."""
+    return float(0.00016927 * image_seq_len + 0.45666666)
+
+
+def compute_flux2_empirical_mu(image_seq_len: int, num_steps: int) -> float:
+    """Exact Diffusers Flux2Pipeline empirical inference shift mu(image_seq_len, num_steps)."""
+    a1, b1 = 8.73809524e-05, 1.89833333
+    a2, b2 = 0.00016927, 0.45666666
+    if image_seq_len > 4300:
+        return float(a2 * image_seq_len + b2)
+    m_200 = a2 * image_seq_len + b2
+    m_10 = a1 * image_seq_len + b1
+    a = (m_200 - m_10) / 190.0
+    b = m_200 - 200.0 * a
+    return float(a * num_steps + b)
+
+
+def make_flux2_val_sigmas(image_seq_len: int, num_steps: int, use_shift: bool = True) -> list[float]:
+    """Return `num_steps + 1` sigmas from 1.0 down to 0.0 matching FlowMatchEulerDiscreteScheduler."""
+    if not use_shift:
+        return [1.0 - i / num_steps for i in range(num_steps)] + [0.0]
+    mu = compute_flux2_empirical_mu(image_seq_len, num_steps)
+    exp_mu = math.exp(mu)
+    out: list[float] = []
+    for i in range(num_steps):
+        s = 1.0 - i * (1.0 - 1.0 / num_steps) / max(1, num_steps - 1) if num_steps > 1 else 1.0
+        out.append(1.0 if s >= 1.0 else exp_mu / (exp_mu + (1.0 / s - 1.0)))
+    out.append(0.0)
+    return out
+
+
 @torch.no_grad()
 def encode_flux2(
     vae: AutoencoderKLFlux2,
@@ -1249,6 +1281,7 @@ def run_validation(
     seed: int = 42,
     tag_vocab: DanbooruTagVocab | None = None,
     tag_ple_max_tags: int = 64,
+    flux2_time_shift: bool = True,
 ) -> Path:
     model.eval()
     prompts = prompts or VAL_PROMPTS
@@ -1282,9 +1315,10 @@ def run_validation(
     aspect_ratio = torch.zeros(len(prompts), device=device, dtype=amp_dtype)
     pos_map = make_axial_pos_no_cache(lat_h, lat_w, device=device, dtype=amp_dtype)[None].expand(len(prompts), -1, -1)
 
-    dt = 1.0 / num_steps
-    t_val = 1.0
-    for _ in range(num_steps):
+    sigmas = make_flux2_val_sigmas(lat_h * lat_w, num_steps, use_shift=flux2_time_shift)
+    for i in range(num_steps):
+        t_val = sigmas[i]
+        dt = sigmas[i] - sigmas[i + 1]
         t = torch.full((len(prompts),), t_val, device=device, dtype=amp_dtype)
         with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
             cond = model(
@@ -1306,7 +1340,6 @@ def run_validation(
                 tag_ids=neg_tag_ids,
             ).float()
         z = z - dt * (uncond + cfg_scale * (cond - uncond))
-        t_val -= dt
 
     vae_was_cpu = next(vae.parameters()).device.type == "cpu"
     if vae_was_cpu:
@@ -1377,6 +1410,8 @@ def parse_args():
     p.add_argument("--tread_grid_size", type=int, default=4, help="Stratified NxN grid drop for TREAD (4 = 4x4 stratified; 0 = pure random)")
     p.add_argument("--cautious_wd", action="store_true", default=True, help="Use Cautious Weight Decay (CWD, arXiv:2510.12402v2)")
     p.add_argument("--no_cautious_wd", dest="cautious_wd", action="store_false")
+    p.add_argument("--flux2_time_shift", action="store_true", default=True, help="Use FLUX.2 dynamic resolution time shift in training (sigmoid(N(0,1)+mu(seq_len))) and validation (compute_empirical_mu)")
+    p.add_argument("--no_flux2_time_shift", dest="flux2_time_shift", action="store_false")
     p.add_argument("--delta_fm_lambda", type=float, default=0.0, help="Contrastive Flow Matching (DeltaFM) weight after patch warmup (0.0 = disabled; try 0.05 to enable)")
     p.add_argument("--tag_dropout", type=float, default=0.1)
     p.add_argument("--max_ctx_len", type=int, default=128)
@@ -1655,6 +1690,10 @@ def main():
         f"sparse_ple={'SparseAdam (lr=' + f'{args.lr * 0.01:.1e})' if sparse_optimizer is not None else 'off'}",
         flush=True,
     )
+    print(
+        f"[schedule] {'FLUX.2 dynamic time shift (train: sigmoid(N(0,1)+mu(N)), val: compute_empirical_mu)' if args.flux2_time_shift else 'Unshifted Logit-Normal(0,1) + linear Euler'}",
+        flush=True,
+    )
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and amp_dtype == torch.float16))
 
     model.train()
@@ -1757,7 +1796,11 @@ def main():
         log_ars = torch.full((b,), log_ar, device=device, dtype=amp_dtype)
 
         noise = torch.randn_like(latents, dtype=torch.float32)
-        t = torch.sigmoid(torch.randn(b, 1, 1, 1, device=device))
+        if args.flux2_time_shift:
+            mu_t = flux2_train_mu((h_px // 16) * (w_px // 16))
+            t = torch.sigmoid(torch.randn(b, 1, 1, 1, device=device) + mu_t)
+        else:
+            t = torch.sigmoid(torch.randn(b, 1, 1, 1, device=device))
         noisy = t * noise + (1.0 - t) * latents.float()
         target = noise - latents.float()
 
@@ -1851,6 +1894,7 @@ def main():
                 num_steps=args.val_steps, cfg_scale=args.val_cfg,
                 tread_gamma2=args.val_tread_gamma2, seed=args.seed,
                 tag_vocab=tag_vocab, tag_ple_max_tags=args.tag_ple_max_tags,
+                flux2_time_shift=args.flux2_time_shift,
             )
         if wb is not None:
             import wandb
