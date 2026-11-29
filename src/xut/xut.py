@@ -9,7 +9,16 @@ from .modules.patch import PatchEmbed, UnPatch
 from .modules.axial_rope import make_axial_pos
 from .modules.time_emb import TimestepEmbedding
 from .modules.norm import RMSNorm, DyT
+from .modules.tag_ple import TagPLEEmbedder
 from .utils import isiterable
+
+
+def _inject_ple(x: torch.Tensor, ple_state, local_idx: int) -> torch.Tensor:
+    """Out-of-place Gemma-4-E2B PLE injection into the trailing `k_tags` slots of `x`."""
+    injectors, ple_all, tag_valid, layer_offset, k_tags = ple_state
+    layer_idx = layer_offset + local_idx
+    x_tags = injectors[layer_idx](x[:, -k_tags:], ple_all[:, :, layer_idx, :], tag_valid)
+    return torch.cat([x[:, :-k_tags], x_tags], dim=1)
 
 
 class TBackBone(nn.Module):
@@ -73,11 +82,14 @@ class TBackBone(nn.Module):
         pos_map=None,
         y=None,
         shared_adaln=None,
+        ple_state=None,
     ):
         if pos_map is not None:
             assert pos_map.size(1) == x.size(1)
 
         for idx, block in enumerate(self.blocks):
+            if ple_state is not None:
+                x = _inject_ple(x, ple_state, idx)
             do_ckpt = (self.grad_ckpt is True) or (self.grad_ckpt == "half" and idx % 2 == 0)
             if do_ckpt:
                 x = checkpoint(
@@ -196,6 +208,7 @@ class XUTBackBone(nn.Module):
         y=None,
         shared_adaln=None,
         return_enc_out=False,
+        ple_state=None,
     ):
         if pos_map is not None:
             assert pos_map.size(1) == x.size(1)
@@ -204,6 +217,8 @@ class XUTBackBone(nn.Module):
         b_counter = 0
         for blocks in self.enc_blocks:
             for block in blocks:
+                if ple_state is not None:
+                    x = _inject_ple(x, ple_state, b_counter)
                 do_ckpt = (self.grad_ckpt is True) or (self.grad_ckpt == "half" and b_counter % 2 == 0)
                 b_counter += 1
                 if do_ckpt:
@@ -226,6 +241,8 @@ class XUTBackBone(nn.Module):
 
         for blocks in self.dec_blocks:
             first_block = blocks[0]
+            if ple_state is not None:
+                x = _inject_ple(x, ple_state, b_counter)
             do_ckpt = (self.grad_ckpt is True) or (self.grad_ckpt == "half" and b_counter % 2 == 0)
             b_counter += 1
             if do_ckpt:
@@ -247,6 +264,8 @@ class XUTBackBone(nn.Module):
                 )
 
             for block in blocks[1:]:
+                if ple_state is not None:
+                    x = _inject_ple(x, ple_state, b_counter)
                 do_ckpt = (self.grad_ckpt is True) or (self.grad_ckpt == "half" and b_counter % 2 == 0)
                 b_counter += 1
                 if do_ckpt:
@@ -305,6 +324,7 @@ class XUDiT(nn.Module):
         double_t=False,
         addon_info_embs_dim=None,
         tread_config=None,
+        tag_ple_config=None,
     ):
         super().__init__()
         self.backbone = XUTBackBone(
@@ -406,6 +426,26 @@ class XUDiT(nn.Module):
         self.ctx_dim = ctx_dim
         self.ctx_size = ctx_size
         self.grad_ckpt = False
+
+        self.num_prev_tread_layers = len(self.prev_tread_trns.blocks) if self.use_tread else 0
+        self.num_backbone_layers = sum(len(b) for b in self.backbone.enc_blocks) + sum(
+            len(b) for b in self.backbone.dec_blocks
+        )
+        self.num_post_tread_layers = len(self.post_tread_trns.blocks) if self.use_tread else 0
+        self.total_transformer_layers = (
+            self.num_prev_tread_layers + self.num_backbone_layers + self.num_post_tread_layers
+        )
+        if tag_ple_config is not None:
+            self.tag_ple = TagPLEEmbedder(
+                vocab_size=int(tag_ple_config.get("vocab_size", 65536)),
+                num_layers=self.total_transformer_layers,
+                dim=dim,
+                d_ple=int(tag_ple_config.get("d_ple", 256)),
+                d_base=int(tag_ple_config.get("d_base", 256)),
+            )
+        else:
+            self.tag_ple = None
+
         self.init_weight()
 
     def init_weight(self):
@@ -513,6 +553,7 @@ class XUDiT(nn.Module):
         addon_info=None,
         tread_rate=None,
         return_enc_out=False,
+        tag_ids=None,
     ):
         n, c, h, w = x.size()
         t = t.reshape(n, -1)
@@ -570,15 +611,61 @@ class XUDiT(nn.Module):
                 )
             ctx = None
 
+        ple_state_prev = None
+        ple_state_bb = None
+        ple_state_post = None
+        full_x_mask = None
+        tag_key_bias = None
+        k_tags = 0
+        if self.tag_ple is not None and tag_ids is not None:
+            x_tags, ple_all, tag_valid = self.tag_ple.embed(tag_ids, x.dtype)
+            k_tags = tag_ids.size(1)
+            x = torch.cat([x, x_tags], dim=1)
+            if pos_map is not None:
+                pos_map = torch.cat(
+                    [
+                        pos_map,
+                        torch.zeros(n, k_tags, pos_map.size(2), device=x.device, dtype=pos_map.dtype),
+                    ],
+                    dim=1,
+                )
+            # Additive key-padding mask [B, 1, N] (0.0 for valid keys, -inf for <pad> tag keys).
+            tag_key_bias = torch.zeros(n, 1, k_tags, device=x.device, dtype=x.dtype).masked_fill(
+                tag_ids.unsqueeze(1) == 0, float("-inf")
+            )
+            non_tag_len = x.size(1) - k_tags
+            full_x_mask = torch.cat(
+                [torch.zeros(n, 1, non_tag_len, device=x.device, dtype=x.dtype), tag_key_bias],
+                dim=2,
+            )
+            ple_state_prev = (self.tag_ple.injectors, ple_all, tag_valid, 0, k_tags)
+            ple_state_bb = (
+                self.tag_ple.injectors,
+                ple_all,
+                tag_valid,
+                self.num_prev_tread_layers,
+                k_tags,
+            )
+            ple_state_post = (
+                self.tag_ple.injectors,
+                ple_all,
+                tag_valid,
+                self.num_prev_tread_layers + self.num_backbone_layers,
+                k_tags,
+            )
+
         full_length = x.size(1)
         xt_selection_length = length
+        bb_x_mask = full_x_mask
         if self.use_tread:
             x = self.prev_tread_trns(
                 x,
                 ctx=ctx,
+                x_mask=full_x_mask,
                 pos_map=pos_map,
                 y=t_emb,
                 shared_adaln=shared_adaln_state,
+                ple_state=ple_state_prev,
             )
             rate = tread_rate if tread_rate is not None else (self.dropout_ratio if self.training else 0.0)
             if rate and rate > 0.0:
@@ -597,7 +684,7 @@ class XUDiT(nn.Module):
                     keep_img = perm[:, :xt_selection_length]
                     drop_img = perm[:, xt_selection_length:]
 
-                if self.ctx_proj is not None:
+                if full_length > length:
                     ctx_idx = torch.arange(length, full_length, device=x.device).unsqueeze(0).expand(n, -1)
                     keep_idx = torch.cat([keep_img, ctx_idx], dim=1)
                 else:
@@ -610,16 +697,24 @@ class XUDiT(nn.Module):
                     pos_map = torch.gather(
                         pos_map, 1, keep_idx.unsqueeze(-1).expand(-1, -1, pos_map.size(2))
                     )
+                if tag_key_bias is not None:
+                    bb_non_tag_len = x.size(1) - k_tags
+                    bb_x_mask = torch.cat(
+                        [torch.zeros(n, 1, bb_non_tag_len, device=x.device, dtype=x.dtype), tag_key_bias],
+                        dim=2,
+                    )
                 did_tread = True
             else:
                 did_tread = False
         backbone_out = self.backbone(
             x,
             ctx=ctx,
+            x_mask=bb_x_mask,
             pos_map=pos_map,
             y=t_emb,
             shared_adaln=shared_adaln_state,
             return_enc_out=return_enc_out,
+            ple_state=ple_state_bb,
         )
         if return_enc_out:
             backbone_out, enc_out = backbone_out
@@ -637,9 +732,11 @@ class XUDiT(nn.Module):
             out = self.post_tread_trns(
                 out,
                 ctx=ctx,
+                x_mask=full_x_mask,
                 pos_map=pos_map,
                 y=t_emb,
                 shared_adaln=shared_adaln_state,
+                ple_state=ple_state_post,
             )
         else:
             out = backbone_out

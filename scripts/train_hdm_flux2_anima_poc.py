@@ -73,6 +73,7 @@ from transformers import AutoTokenizer, Qwen3Model
 import xut.env
 xut.env.TORCH_COMPILE = False
 from xut.modules.axial_rope import make_axial_pos_no_cache
+from xut.modules.tag_ple import DanbooruTagVocab
 from xut.optim import CautiousAdamW
 from xut.xut import XUDiT
 
@@ -883,6 +884,7 @@ def load_hdm_for_flux2(
     device: torch.device,
     grad_ckpt: str | bool = "half",
     resume_path: str = "",
+    tag_ple_config: dict | None = None,
 ) -> XUDiT:
     cfg_path = hf_hub_download(hdm_repo, "transformer/config.json")
     cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
@@ -893,29 +895,56 @@ def load_hdm_for_flux2(
     # Adapt patch interface to FLUX.2 patchified latents: [B, 128, H/16, W/16]
     cfg["input_dim"] = 128
     cfg["patch_size"] = 1
+    if tag_ple_config is not None:
+        cfg["tag_ple_config"] = tag_ple_config
 
     model = XUDiT(**cfg)
 
     if resume_path:
         raw_sd = load_file(resume_path, device="cpu")
         state_dict = clean_state_dict(raw_sd)
-        model.load_state_dict(state_dict, strict=True)
-        print(f"Resumed FLUX.2-adapted HDM-340M from {resume_path} (grad_ckpt={grad_ckpt}).", flush=True)
+        has_ple_in_ckpt = any(k.startswith("tag_ple.") for k in state_dict)
+        if tag_ple_config is not None and not has_ple_in_ckpt:
+            missing, unexpected = model.load_state_dict(state_dict, strict=False)
+            non_ple_missing = [k for k in missing if not k.startswith("tag_ple.")]
+            assert not non_ple_missing and not unexpected, (
+                f"Checkpoint mismatch while attaching Tag PLE: missing={non_ple_missing}, unexpected={unexpected}"
+            )
+            print(
+                f"Resumed pre-PLE FLUX.2 checkpoint from {resume_path} and attached fresh Tag PLE "
+                f"({len(missing)} keys, zero-init alpha, grad_ckpt={grad_ckpt}).",
+                flush=True,
+            )
+        else:
+            model.load_state_dict(state_dict, strict=True)
+            print(f"Resumed FLUX.2-adapted HDM-340M from {resume_path} (grad_ckpt={grad_ckpt}).", flush=True)
     else:
         ckpt_path = hf_hub_download(hdm_repo, "transformer/diffusion_pytorch_model.safetensors")
         raw_sd = clean_state_dict(load_file(ckpt_path, device="cpu"))
         state_dict = {}
-        dropped = []
         for k, v in raw_sd.items():
             if k.startswith("in_patch.") or k.startswith("out_patch."):
-                dropped.append(k)
                 continue
             state_dict[k] = v
         missing, unexpected = model.load_state_dict(state_dict, strict=False)
+        patch_missing = [k for k in missing if not k.startswith("tag_ple.")]
+        ple_missing = [k for k in missing if k.startswith("tag_ple.")]
         print(f"Loaded pretrained HDM-340M backbone from {hdm_repo} -> adapted to FLUX.2 (128ch, p=1).", flush=True)
-        print(f"  Re-initialized patch layers ({len(missing)} keys): {missing}", flush=True)
+        print(f"  Re-initialized patch layers ({len(patch_missing)} keys): {patch_missing}", flush=True)
+        if ple_missing:
+            print(f"  Initialized Gemma-4-E2B Tag PLE ({len(ple_missing)} keys, alpha=0).", flush=True)
         if unexpected:
             print(f"  Unexpected keys: {unexpected}", flush=True)
+
+    if model.tag_ple is not None:
+        tot_p = sum(p.numel() for p in model.parameters())
+        tbl_p = model.tag_ple.base_emb.weight.numel() + model.tag_ple.ple_emb.weight.numel()
+        act_p = tot_p - tbl_p
+        print(
+            f"[tag-ple] Active compute: {act_p / 1e6:.2f}M | Lookup tables (0-FLOP): {tbl_p / 1e6:.2f}M | "
+            f"Total: {tot_p / 1e6:.2f}M (V={model.tag_ple.vocab_size:,}, L={model.tag_ple.num_layers}, d_ple={model.tag_ple.d_ple})",
+            flush=True,
+        )
 
     model.set_grad_ckpt(grad_ckpt)
     return model.to(device)
@@ -934,15 +963,20 @@ def build_mup_optimizer(
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
-        if param.ndim < 2:
-            fan_in = param.numel()
-        elif param.ndim > 2:
-            fan_in = math.prod(param.shape[1:])
+        if "tag_ple.base_emb" in name or "tag_ple.ple_emb" in name:
+            # Sparse-hit tag lookup tables: width-independent embedding LR & zero weight decay
+            eff_lr = base_lr * 0.01
+            eff_wd = 0.0
         else:
-            fan_in = param.shape[1]
-        mult = patch_lr_mult if ("in_patch" in name or "out_patch" in name) else 1.0
-        eff_lr = (base_lr * mult) / fan_in
-        eff_wd = 0.0 if param.ndim < 2 else weight_decay
+            if param.ndim < 2:
+                fan_in = param.numel()
+            elif param.ndim > 2:
+                fan_in = math.prod(param.shape[1:])
+            else:
+                fan_in = param.shape[1]
+            mult = patch_lr_mult if ("in_patch" in name or "out_patch" in name) else 1.0
+            eff_lr = (base_lr * mult) / fan_in
+            eff_wd = 0.0 if param.ndim < 2 else weight_decay
         grouped[(eff_lr, eff_wd)].append(param)
     param_groups = [
         {"params": ps, "lr": lr_v, "weight_decay": wd_v}
@@ -997,6 +1031,8 @@ def set_warmup_trainable(model: XUDiT, warmup: bool, num_edge_layers: int = 2):
         *first_blks,
         *last_blks,
     ]
+    if getattr(model, "tag_ple", None) is not None:
+        unfrozen_modules.append(("tag_ple", model.tag_ple))
     unfrozen_param_ids = {id(p) for _, mod in unfrozen_modules for p in mod.parameters()}
     for param in model.parameters():
         param.requires_grad_(id(param) in unfrozen_param_ids)
@@ -1028,12 +1064,24 @@ def run_validation(
     cfg_scale: float = 3.5,
     tread_gamma2: float = 0.5,
     seed: int = 42,
+    tag_vocab: DanbooruTagVocab | None = None,
+    tag_ple_max_tags: int = 64,
 ) -> Path:
     model.eval()
     prompts = prompts or VAL_PROMPTS
     neg_prompts = [VAL_NEG_PROMPT] * len(prompts)
     pos_tok = tokenizer(prompts, padding="longest", pad_to_multiple_of=8, truncation=True, max_length=128, return_tensors="pt")
     neg_tok = tokenizer(neg_prompts, padding="longest", pad_to_multiple_of=8, truncation=True, max_length=128, return_tensors="pt")
+    pos_tag_ids = (
+        tag_vocab.encode_batch(prompts, max_tags=tag_ple_max_tags, pad_to_multiple_of=8).to(device)
+        if tag_vocab is not None
+        else None
+    )
+    neg_tag_ids = (
+        tag_vocab.encode_batch(neg_prompts, max_tags=tag_ple_max_tags, pad_to_multiple_of=8).to(device)
+        if tag_vocab is not None
+        else None
+    )
 
     with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
         pos_emb = text_encoder(
@@ -1058,8 +1106,24 @@ def run_validation(
     for _ in range(num_steps):
         t = torch.full((len(prompts),), t_val, device=device, dtype=amp_dtype)
         with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
-            cond = model(z.to(amp_dtype), t, ctx=pos_emb, pos_map=pos_map, addon_info=aspect_ratio, tread_rate=0.0).float()
-            uncond = model(z.to(amp_dtype), t, ctx=neg_emb, pos_map=pos_map, addon_info=aspect_ratio, tread_rate=tread_gamma2).float()
+            cond = model(
+                z.to(amp_dtype),
+                t,
+                ctx=pos_emb,
+                pos_map=pos_map,
+                addon_info=aspect_ratio,
+                tread_rate=0.0,
+                tag_ids=pos_tag_ids,
+            ).float()
+            uncond = model(
+                z.to(amp_dtype),
+                t,
+                ctx=neg_emb,
+                pos_map=pos_map,
+                addon_info=aspect_ratio,
+                tread_rate=tread_gamma2,
+                tag_ids=neg_tag_ids,
+            ).float()
         z = z - dt * (uncond + cfg_scale * (cond - uncond))
         t_val -= dt
 
@@ -1135,6 +1199,14 @@ def parse_args():
     p.add_argument("--delta_fm_lambda", type=float, default=0.0, help="Contrastive Flow Matching (DeltaFM) weight after patch warmup (0.0 = disabled; try 0.05 to enable)")
     p.add_argument("--tag_dropout", type=float, default=0.1)
     p.add_argument("--max_ctx_len", type=int, default=128)
+    p.add_argument("--tag_ple", action="store_true", default=True, help="Enable Gemma-4-E2B Per-Layer Tag Embeddings concatenated into XUDiT alongside Qwen3")
+    p.add_argument("--no_tag_ple", dest="tag_ple", action="store_false")
+    p.add_argument("--tag_ple_vocab_size", type=int, default=65536, help="Canonical Danbooru tag vocab size (including <pad>)")
+    p.add_argument("--tag_ple_dim", type=int, default=256, help="Per-layer tag embedding dimension d_ple (256 = Gemma 4 E2B)")
+    p.add_argument("--tag_ple_base_dim", type=int, default=256, help="Shared base tag embedding dimension d_base")
+    p.add_argument("--tag_ple_max_tags", type=int, default=64, help="Max unordered Danbooru tag tokens concatenated per sample")
+    p.add_argument("--tag_vocab", type=str, default="", help="Optional local vocab.tsv or .json path for Tag PLE")
+    p.add_argument("--tag_vocab_repo", type=str, default="Shio-Koube/danbooru2026-tags-uint32", help="HF dataset repo containing danbooru2026_tags_uint32.tar.zst (vocab.tsv)")
     p.add_argument("--grad_ckpt", type=str, default="auto", choices=["auto", "true", "half", "false"])
     p.add_argument("--compile", action="store_true", default=True)
     p.add_argument("--no_compile", dest="compile", action="store_false")
@@ -1177,7 +1249,8 @@ def main():
         vram_gb = 0.0
 
     if args.grad_ckpt == "auto":
-        grad_ckpt = False if vram_gb >= 22.0 else "half"
+        min_vram_gb = 28.0 if args.tag_ple else 22.0
+        grad_ckpt = False if vram_gb >= min_vram_gb else "half"
     elif args.grad_ckpt == "true":
         grad_ckpt = True
     elif args.grad_ckpt == "half":
@@ -1286,7 +1359,36 @@ def main():
         print("Compiling Qwen3-0.6B text encoder (dynamic=True, use_cache=False)...", flush=True)
         text_encoder = torch.compile(text_encoder, mode="default", dynamic=True)
 
-    model = load_hdm_for_flux2(args.hdm_repo, device=device, grad_ckpt=grad_ckpt, resume_path=args.resume)
+    tag_ple_config = (
+        {
+            "vocab_size": args.tag_ple_vocab_size,
+            "d_ple": args.tag_ple_dim,
+            "d_base": args.tag_ple_base_dim,
+        }
+        if args.tag_ple
+        else None
+    )
+    model = load_hdm_for_flux2(
+        args.hdm_repo,
+        device=device,
+        grad_ckpt=grad_ckpt,
+        resume_path=args.resume,
+        tag_ple_config=tag_ple_config,
+    )
+    tag_vocab = None
+    if args.tag_ple:
+        vocab_cache = out_dir / f"tag_vocab_{args.tag_ple_vocab_size}.json"
+        fallback_caps = None
+        if store is not None and not (args.tag_vocab and Path(args.tag_vocab).exists()) and not vocab_cache.exists():
+            fallback_caps = [c for b in store.buckets.values() for c in b["captions"]]
+        tag_vocab = DanbooruTagVocab.load_or_build(
+            vocab_path=args.tag_vocab,
+            vocab_repo=args.tag_vocab_repo,
+            cache_file=vocab_cache,
+            fallback_captions=fallback_caps,
+            vocab_size=args.tag_ple_vocab_size,
+            hf_token=hf_token,
+        )
     if getattr(model, "use_tread", False):
         model.dropout_ratio = args.tread_rate
         model.tread_grid_size = args.tread_grid_size
@@ -1362,11 +1464,20 @@ def main():
                         )
                     inp_ids = toks.input_ids
                     attn_m = toks.attention_mask
+                    tag_ids = (
+                        tag_vocab.encode_batch(
+                            captions_drop, max_tags=args.tag_ple_max_tags, pad_to_multiple_of=8
+                        )
+                        if tag_vocab is not None
+                        else None
+                    )
                     if pin_h2d:
                         batch_x = batch_x.pin_memory()
                         inp_ids = inp_ids.pin_memory()
                         attn_m = attn_m.pin_memory()
-                    item = (batch_x, inp_ids, attn_m, hw_px, log_ar)
+                        if tag_ids is not None:
+                            tag_ids = tag_ids.pin_memory()
+                    item = (batch_x, inp_ids, attn_m, tag_ids, hw_px, log_ar)
                     while not stop_ev.is_set():
                         try:
                             q.put(item, timeout=0.2)
@@ -1397,7 +1508,7 @@ def main():
         finally:
             stop_ev.set()
 
-    def _micro_step(batch_x, input_ids, attention_mask, hw_px, log_ar, use_dfm: bool, scale_loss: float):
+    def _micro_step(batch_x, input_ids, attention_mask, tag_ids, hw_px, log_ar, use_dfm: bool, scale_loss: float):
         """Runs 1 micro-batch with ZERO GPU->CPU .item() syncs; returns detached GPU scalar tensors."""
         h_px, w_px = hw_px
         b = batch_x.shape[0]
@@ -1415,6 +1526,7 @@ def main():
                 use_cache=False,
             ).last_hidden_state
 
+        tag_ids_gpu = tag_ids.to(device, non_blocking=True) if tag_ids is not None else None
         pos_map = get_pos_map(h_px, w_px, b)
         log_ars = torch.full((b,), log_ar, device=device, dtype=amp_dtype)
 
@@ -1424,7 +1536,14 @@ def main():
         target = noise - latents.float()
 
         with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
-            pred = model(noisy.to(amp_dtype), t.view(b).to(amp_dtype), ctx=ctx, pos_map=pos_map, addon_info=log_ars)
+            pred = model(
+                noisy.to(amp_dtype),
+                t.view(b).to(amp_dtype),
+                ctx=ctx,
+                pos_map=pos_map,
+                addon_info=log_ars,
+                tag_ids=tag_ids_gpu,
+            )
 
         pred_f = pred.float()
         fm_loss = F.mse_loss(pred_f, target)
@@ -1472,7 +1591,16 @@ def main():
 
         state_tmp = out_dir / "train_state.json.tmp"
         state_tmp.write_text(
-            json.dumps({"epoch": epoch_idx, "step": step_idx, "tag": tag, "latest": latest_path.name}, indent=2),
+            json.dumps(
+                {
+                    "epoch": epoch_idx,
+                    "step": step_idx,
+                    "tag": tag,
+                    "latest": latest_path.name,
+                    "tag_ple_config": tag_ple_config,
+                },
+                indent=2,
+            ),
             encoding="utf-8",
         )
         os.replace(state_tmp, out_dir / "train_state.json")
@@ -1488,6 +1616,7 @@ def main():
                 prompts=val_prompts, resolution=args.val_res,
                 num_steps=args.val_steps, cfg_scale=args.val_cfg,
                 tread_gamma2=args.val_tread_gamma2, seed=args.seed,
+                tag_vocab=tag_vocab, tag_ple_max_tags=args.tag_ple_max_tags,
             )
         if wb is not None:
             import wandb
@@ -1529,11 +1658,13 @@ def main():
                 raw_src = (next(stream_iter) for _ in range(n_ep_batches))
 
             pbar = tqdm(_async_tokenize_prefetch(raw_src), total=n_ep_batches, desc=f"Epoch {epoch}/{args.epochs}")
-            for batch_x, inp_ids, attn_m, hw_px, log_ar in pbar:
+            for batch_x, inp_ids, attn_m, tag_ids, hw_px, log_ar in pbar:
                 if accum_cnt == 0:
                     _maybe_unfreeze(global_step + 1)
                 use_dfm = (not in_warmup) and (args.delta_fm_lambda > 0.0)
-                l_tot, l_fm, l_neg = _micro_step(batch_x, inp_ids, attn_m, hw_px, log_ar, use_dfm=use_dfm, scale_loss=1.0 / args.grad_accum)
+                l_tot, l_fm, l_neg = _micro_step(
+                    batch_x, inp_ids, attn_m, tag_ids, hw_px, log_ar, use_dfm=use_dfm, scale_loss=1.0 / args.grad_accum
+                )
                 step_tot_t = step_tot_t + l_tot
                 step_fm_t = step_fm_t + l_fm
                 step_neg_t = step_neg_t + l_neg
@@ -1643,8 +1774,10 @@ def main():
             step_neg_t = zero_gpu
             use_dfm = (not in_warmup) and (args.delta_fm_lambda > 0.0)
             for _ in range(args.grad_accum):
-                batch_x, inp_ids, attn_m, hw_px, log_ar = next(data_iter)
-                l_tot, l_fm, l_neg = _micro_step(batch_x, inp_ids, attn_m, hw_px, log_ar, use_dfm=use_dfm, scale_loss=1.0 / args.grad_accum)
+                batch_x, inp_ids, attn_m, tag_ids, hw_px, log_ar = next(data_iter)
+                l_tot, l_fm, l_neg = _micro_step(
+                    batch_x, inp_ids, attn_m, tag_ids, hw_px, log_ar, use_dfm=use_dfm, scale_loss=1.0 / args.grad_accum
+                )
                 step_tot_t = step_tot_t + l_tot
                 step_fm_t = step_fm_t + l_fm
                 step_neg_t = step_neg_t + l_neg
