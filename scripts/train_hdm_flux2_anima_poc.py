@@ -167,8 +167,170 @@ def decode_flux2(
 
 
 # ---------------------------------------------------------------------------
-# 2. Zero-Disk HTTP WebDataset Streaming + On-the-Fly AR Bucketing
+# 2. Caption Normalization, Real-Image AR Bucketing & Danbooru2026 Metadata
 # ---------------------------------------------------------------------------
+Image.MAX_IMAGE_PIXELS = 200_000_000
+KAOMOJI_CHARS = set("^><=;:")
+
+
+def make_ar_buckets(base_res: int = 512) -> list[tuple[int, int]]:
+    """7 aspect-ratio buckets (16px-aligned) matching anima-turbo-512-wds at base_res=512."""
+    ratios = [(1.0, 1.0), (1.0, 672 / 512), (1.0, 1.5), (1.0, 896 / 512), (672 / 512, 1.0), (1.5, 1.0), (896 / 512, 1.0)]
+    out = []
+    for rw, rh in ratios:
+        bw = max(64, int(round((base_res * rw) / 16)) * 16)
+        bh = max(64, int(round((base_res * rh) / 16)) * 16)
+        if (bw, bh) not in out:
+            out.append((bw, bh))
+    return out
+
+
+def composite_rgb(img: Image.Image) -> Image.Image:
+    """Safely convert RGBA/LA/palette-transparent anime PNGs onto white background."""
+    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+        rgba = img.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.split()[-1])
+        return bg
+    return img.convert("RGB")
+
+
+def resize_crop_to_bucket(
+    img: Image.Image,
+    buckets: list[tuple[int, int]],
+    min_side: int = 256,
+    max_ar: float = 2.5,
+) -> tuple[str, Image.Image] | None:
+    """Snap arbitrary real image to closest AR bucket, Lanczos-resize & center-crop."""
+    w, h = img.size
+    if min(w, h) < min_side:
+        return None
+    ar = w / max(1, h)
+    if max_ar > 0 and (ar > max_ar or (1.0 / ar) > max_ar):
+        return None
+    log_ar = math.log(ar)
+    bw, bh = min(buckets, key=lambda b: abs(log_ar - math.log(b[0] / b[1])))
+    scale = max(bw / w, bh / h)
+    new_w = max(bw, int(round(w * scale)))
+    new_h = max(bh, int(round(h * scale)))
+    rgb = composite_rgb(img)
+    if (new_w, new_h) != (w, h):
+        rgb = rgb.resize((new_w, new_h), Image.LANCZOS)
+    left = (new_w - bw) // 2
+    top = (new_h - bh) // 2
+    rgb = rgb.crop((left, top, left + bw, top + bh))
+    return f"{bw}x{bh}", rgb
+
+
+def clean_danbooru_tag(tag: str) -> str:
+    if any(ch in tag for ch in KAOMOJI_CHARS):
+        return tag
+    return tag.replace("_", " ")
+
+
+def build_danbooru_caption(
+    char_s: str, copy_s: str, art_s: str, gen_s: str, rating: str, score: int, year: int | None
+) -> str:
+    parts: list[str] = []
+    for raw_s in (char_s, copy_s, art_s, gen_s):
+        if raw_s:
+            parts.extend(clean_danbooru_tag(t) for t in raw_s.split() if t)
+    if score >= 50:
+        parts.append("masterpiece")
+    elif score >= 15:
+        parts.append("best quality")
+    if year is not None:
+        if year >= 2022:
+            parts.append("newest")
+        elif year >= 2019:
+            parts.append("recent")
+    if rating == "g":
+        parts.extend(["general", "safe"])
+    elif rating == "s":
+        parts.append("sensitive")
+    elif rating == "q":
+        parts.append("questionable")
+    elif rating == "e":
+        parts.append("explicit")
+    return ", ".join(parts)
+
+
+def load_danbooru2026_captions(
+    hf_repo: str = "nyanko-devs/danbooru2026",
+    meta_parquet: str = "",
+    rating_filter: str = "g",
+    min_score: int = 15,
+    min_year: int = 2018,
+    hf_token: str | None = None,
+) -> dict[int, str]:
+    """
+    Memory-compact Danbooru2026 metadata loader: filters row-groups on the fly and stores
+    only `dict[post_id, caption_str]` (<1 GB RAM instead of 15+ GB for raw dicts).
+    """
+    import pyarrow.parquet as pq
+
+    if meta_parquet and Path(meta_parquet).exists():
+        pq_path = meta_parquet
+    else:
+        print(f"[danbooru] Downloading metadata/posts-snapshot.parquet from {hf_repo}...", flush=True)
+        pq_path = hf_hub_download(
+            repo_id=hf_repo,
+            filename="metadata/posts-snapshot.parquet",
+            repo_type="dataset",
+            token=hf_token,
+        )
+
+    allowed_ratings = {r.strip().lower() for r in rating_filter.split(",") if r.strip()} if rating_filter else set()
+    pf = pq.ParquetFile(pq_path)
+    avail = set(pf.schema_arrow.names)
+    has_created = "created_at" in avail
+    cols = [c for c in ("id", "rating", "score", "tag_string_artist", "tag_string_character", "tag_string_copyright", "tag_string_general") if c in avail]
+    if has_created:
+        cols.append("created_at")
+
+    t0 = time.time()
+    id_to_cap: dict[int, str] = {}
+    for rg in tqdm(range(pf.num_row_groups), desc="Indexing Danbooru2026 metadata"):
+        tbl = pf.read_row_group(rg, columns=cols)
+        ids = tbl["id"].to_pylist()
+        ratings = tbl["rating"].to_pylist() if "rating" in avail else [""] * len(ids)
+        scores = tbl["score"].to_pylist() if "score" in avail else [0] * len(ids)
+        arts = tbl["tag_string_artist"].to_pylist() if "tag_string_artist" in avail else [""] * len(ids)
+        chars = tbl["tag_string_character"].to_pylist() if "tag_string_character" in avail else [""] * len(ids)
+        copys = tbl["tag_string_copyright"].to_pylist() if "tag_string_copyright" in avail else [""] * len(ids)
+        gens = tbl["tag_string_general"].to_pylist() if "tag_string_general" in avail else [""] * len(ids)
+        createds = tbl["created_at"].to_pylist() if has_created else [None] * len(ids)
+
+        for pid, rat, sc, art, ch, cp, gn, cr in zip(ids, ratings, scores, arts, chars, copys, gens, createds):
+            rat_l = (rat or "").lower()
+            if allowed_ratings and rat_l not in allowed_ratings:
+                continue
+            sc_i = int(sc or 0)
+            if min_score > -999999 and sc_i < min_score:
+                continue
+            yr = None
+            if cr is not None:
+                if hasattr(cr, "year"):
+                    yr = int(cr.year)
+                else:
+                    try:
+                        yr = int(str(cr)[:4])
+                    except ValueError:
+                        yr = None
+            if min_year > 0 and yr is not None and yr < min_year:
+                continue
+            if not (gn or ch or cp):
+                continue
+            id_to_cap[int(pid)] = build_danbooru_caption(ch or "", cp or "", art or "", gn or "", rat_l, sc_i, yr)
+
+    print(
+        f"[danbooru] Indexed {len(id_to_cap):,} posts in {time.time() - t0:.1f}s "
+        f"(ratings={sorted(allowed_ratings) if allowed_ratings else 'ALL'}, min_score={min_score}, min_year={min_year})",
+        flush=True,
+    )
+    return id_to_cap
+
+
 def normalize_anima_caption(raw: str, tag_shuffle: bool = True, tag_dropout: float = 0.1) -> str:
     """Convert Anima `@artist` tags to HDM-style `artist` tags, with optional shuffle/dropout."""
     tags = [t.strip() for t in raw.split(",") if t.strip()]
@@ -206,12 +368,15 @@ def stream_wds_ar_batches(
     batch_size: int,
     hf_token: str | None = None,
     tag_dropout: float = 0.1,
-    max_bucket_wait: int = 8,
+    dataset_format: str = "wds",
+    id_to_cap: dict[int, str] | None = None,
+    ar_buckets: list[tuple[int, int]] | None = None,
+    max_ar: float = 2.5,
 ):
     """
     Infinite generator streaming .tar shards directly over HTTP (0 GB disk).
-    Groups decoded images by exact (W, H) aspect-ratio bucket and yields homogeneous
-    batches `(imgs [B, 3, H, W], captions, (H, W), log_ar)` as soon as a bucket fills.
+    Supports both paired WebDataset (`wds`: img + txt) and real Danbooru2026 (`danbooru2026`:
+    raw original images joined with `posts-snapshot.parquet` and snapped to clean AR buckets).
     """
     headers = {"User-Agent": "hdm-flux2-poc/1.0"}
     if hf_token:
@@ -220,6 +385,8 @@ def stream_wds_ar_batches(
     buckets_imgs: dict[tuple[int, int], list[torch.Tensor]] = defaultdict(list)
     buckets_caps: dict[tuple[int, int], list[str]] = defaultdict(list)
     order = list(shard_paths)
+    is_danbooru = dataset_format == "danbooru2026"
+    ar_buckets = ar_buckets or make_ar_buckets(512)
 
     while True:
         random.shuffle(order)
@@ -237,16 +404,41 @@ def stream_wds_ar_batches(
                             if "." not in name:
                                 continue
                             key, ext = name.rsplit(".", 1)
-                            if ext not in ("webp", "png", "jpg", "jpeg", "txt"):
-                                continue
-                            item = pending.setdefault(key, {})
-                            item[ext] = tf.extractfile(m).read()
-                            img_ext = next((e for e in ("webp", "png", "jpg", "jpeg") if e in item), None)
-                            if img_ext and "txt" in item:
+                            ext_l = ext.lower()
+
+                            if is_danbooru:
+                                if ext_l not in ("webp", "png", "jpg", "jpeg"):
+                                    continue
                                 try:
-                                    im = Image.open(io.BytesIO(item[img_ext])).convert("RGB")
+                                    pid = int(key)
+                                except ValueError:
+                                    continue
+                                cap_raw = id_to_cap.get(pid) if id_to_cap is not None else None
+                                if cap_raw is None:
+                                    continue
+                                try:
+                                    raw = tf.extractfile(m).read()
+                                    im = Image.open(io.BytesIO(raw))
+                                    snapped = resize_crop_to_bucket(im, ar_buckets, min_side=256, max_ar=max_ar)
+                                    if snapped is None:
+                                        continue
+                                    bstr, im_rgb = snapped
+                                    w16, h16 = map(int, bstr.split("x"))
+                                    img_t = pil_to_tensor(im_rgb)
+                                    cap = normalize_anima_caption(cap_raw, tag_shuffle=True, tag_dropout=tag_dropout)
+                                except Exception:
+                                    continue
+                            else:
+                                if ext_l not in ("webp", "png", "jpg", "jpeg", "txt"):
+                                    continue
+                                item = pending.setdefault(key, {})
+                                item[ext_l] = tf.extractfile(m).read()
+                                img_ext = next((e for e in ("webp", "png", "jpg", "jpeg") if e in item), None)
+                                if not (img_ext and "txt" in item):
+                                    continue
+                                try:
+                                    im = composite_rgb(Image.open(io.BytesIO(item[img_ext])))
                                     w, h = im.size
-                                    # FLUX.2 patchified stride = 16
                                     w16 = (w // 16) * 16
                                     h16 = (h // 16) * 16
                                     if w16 < 64 or h16 < 64:
@@ -262,17 +454,17 @@ def stream_wds_ar_batches(
                                     continue
                                 pending.pop(key, None)
 
-                                bkey = (h16, w16)
-                                buckets_imgs[bkey].append(img_t)
-                                buckets_caps[bkey].append(cap)
+                            bkey = (h16, w16)
+                            buckets_imgs[bkey].append(img_t)
+                            buckets_caps[bkey].append(cap)
 
-                                if len(buckets_imgs[bkey]) >= batch_size:
-                                    imgs_b = torch.stack(buckets_imgs[bkey][:batch_size])
-                                    caps_b = buckets_caps[bkey][:batch_size]
-                                    del buckets_imgs[bkey][:batch_size]
-                                    del buckets_caps[bkey][:batch_size]
-                                    log_ar = math.log(w16 / h16)
-                                    yield imgs_b, caps_b, bkey, log_ar
+                            if len(buckets_imgs[bkey]) >= batch_size:
+                                imgs_b = torch.stack(buckets_imgs[bkey][:batch_size])
+                                caps_b = buckets_caps[bkey][:batch_size]
+                                del buckets_imgs[bkey][:batch_size]
+                                del buckets_caps[bkey][:batch_size]
+                                log_ar = math.log(w16 / h16)
+                                yield imgs_b, caps_b, bkey, log_ar
             except Exception as e:
                 print(f"[stream warn] {rel_path}: {e}. Moving to next shard.", flush=True)
                 continue
@@ -286,6 +478,10 @@ def prefetched_wds_batches(
     tag_dropout: float = 0.1,
     num_workers: int = 4,
     queue_size: int = 8,
+    dataset_format: str = "wds",
+    id_to_cap: dict[int, str] | None = None,
+    ar_buckets: list[tuple[int, int]] | None = None,
+    max_ar: float = 2.5,
 ):
     """Multi-threaded prefetch wrapper so GPU never waits on HTTP/PIL decoding."""
     q: queue.Queue = queue.Queue(maxsize=queue_size)
@@ -299,6 +495,10 @@ def prefetched_wds_batches(
             batch_size=batch_size,
             hf_token=hf_token,
             tag_dropout=tag_dropout,
+            dataset_format=dataset_format,
+            id_to_cap=id_to_cap,
+            ar_buckets=ar_buckets,
+            max_ar=max_ar,
         )
         for batch in gen:
             q.put(batch)
@@ -317,7 +517,7 @@ def prefetched_wds_batches(
 def _decode_raw_pair(pair: tuple[bytes, bytes]):
     img_bytes, txt_bytes = pair
     try:
-        im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+        im = composite_rgb(Image.open(io.BytesIO(img_bytes)))
         w, h = im.size
         w16, h16 = (w // 16) * 16, (h // 16) * 16
         if w16 < 64 or h16 < 64:
@@ -327,6 +527,21 @@ def _decode_raw_pair(pair: tuple[bytes, bytes]):
         return f"{w16}x{h16}", pil_to_tensor(im), txt_bytes.decode("utf-8", errors="replace").strip()
     except Exception:
         return None
+
+
+def _make_danbooru_decoder(ar_buckets: list[tuple[int, int]], max_ar: float = 2.5):
+    def _decode(pair: tuple[bytes, str]):
+        img_bytes, cap_str = pair
+        try:
+            im = Image.open(io.BytesIO(img_bytes))
+            snapped = resize_crop_to_bucket(im, ar_buckets, min_side=256, max_ar=max_ar)
+            if snapped is None:
+                return None
+            bkey, rgb = snapped
+            return bkey, pil_to_tensor(rgb), cap_str
+        except Exception:
+            return None
+    return _decode
 
 
 @torch.no_grad()
@@ -343,6 +558,10 @@ def cache_wds_shards_to_flux2_latents(
     vae_batch_size: int = 32,
     cache_dtype: str = "fp16",
     decode_workers: int = 4,
+    dataset_format: str = "wds",
+    danbooru_meta_loader=None,
+    ar_buckets: list[tuple[int, int]] | None = None,
+    max_ar: float = 2.5,
 ) -> list[tuple[Path, Path]]:
     cache_dir.mkdir(parents=True, exist_ok=True)
     save_dt = torch.float8_e4m3fn if cache_dtype == "fp8" else torch.float16
@@ -365,9 +584,18 @@ def cache_wds_shards_to_flux2_latents(
         torch.cuda.empty_cache()
         return cached_pairs
 
+    is_danbooru = dataset_format == "danbooru2026"
+    id_to_cap: dict[int, str] | None = None
+    if is_danbooru:
+        assert danbooru_meta_loader is not None
+        id_to_cap = danbooru_meta_loader()
+        decode_fn = _make_danbooru_decoder(ar_buckets or make_ar_buckets(512), max_ar=max_ar)
+    else:
+        decode_fn = _decode_raw_pair
+
     print(
         f"[cache] Found {len(cached_pairs)} cached shard(s); encoding {len(todo_shards)} remaining "
-        f"(vae_bs={vae_batch_size}, decode_workers={decode_workers}, dtype={cache_dtype})...",
+        f"(format={dataset_format}, vae_bs={vae_batch_size}, decode_workers={decode_workers}, dtype={cache_dtype})...",
         flush=True,
     )
     vae.to(device=device, memory_format=torch.channels_last)
@@ -413,11 +641,11 @@ def cache_wds_shards_to_flux2_latents(
                     z = z.to(save_dt)
                 buckets_lats[bkey].append(z.cpu())
 
-            def _process_raw_batch(raw_pairs: list[tuple[bytes, bytes]]):
+            def _process_raw_batch(raw_pairs: list):
                 nonlocal total_imgs
                 if not raw_pairs:
                     return
-                for res in dec_pool.map(_decode_raw_pair, raw_pairs):
+                for res in dec_pool.map(decode_fn, raw_pairs):
                     if res is None:
                         continue
                     bkey, img_t, cap = res
@@ -429,7 +657,7 @@ def cache_wds_shards_to_flux2_latents(
                 raw_pairs.clear()
 
             pending: dict[str, dict] = {}
-            raw_pairs: list[tuple[bytes, bytes]] = []
+            raw_pairs: list = []
             with tarfile.open(local_tar, "r") as tf:
                 for m in tf:
                     if not m.isfile():
@@ -438,38 +666,56 @@ def cache_wds_shards_to_flux2_latents(
                     if "." not in name:
                         continue
                     key, ext = name.rsplit(".", 1)
-                    if ext not in ("webp", "png", "jpg", "jpeg", "txt"):
-                        continue
-                    item = pending.setdefault(key, {})
-                    item[ext] = tf.extractfile(m).read()
-                    img_ext = next((e for e in ("webp", "png", "jpg", "jpeg") if e in item), None)
-                    if img_ext and "txt" in item:
-                        raw_pairs.append((item[img_ext], item["txt"]))
-                        pending.pop(key, None)
+                    ext_l = ext.lower()
+                    if is_danbooru:
+                        if ext_l not in ("webp", "png", "jpg", "jpeg"):
+                            continue
+                        try:
+                            pid = int(key)
+                        except ValueError:
+                            continue
+                        cap_str = id_to_cap.get(pid) if id_to_cap is not None else None
+                        if cap_str is None:
+                            continue
+                        raw_pairs.append((tf.extractfile(m).read(), cap_str))
                         if len(raw_pairs) >= decode_chunk:
                             _process_raw_batch(raw_pairs)
+                    else:
+                        if ext_l not in ("webp", "png", "jpg", "jpeg", "txt"):
+                            continue
+                        item = pending.setdefault(key, {})
+                        item[ext_l] = tf.extractfile(m).read()
+                        img_ext = next((e for e in ("webp", "png", "jpg", "jpeg") if e in item), None)
+                        if img_ext and "txt" in item:
+                            raw_pairs.append((item[img_ext], item["txt"]))
+                            pending.pop(key, None)
+                            if len(raw_pairs) >= decode_chunk:
+                                _process_raw_batch(raw_pairs)
 
             _process_raw_batch(raw_pairs)
             for bkey in list(buckets_imgs.keys()):
                 _flush(bkey)
 
-            tensors = {}
-            meta = {}
-            for bkey, chunks in buckets_lats.items():
-                lat = torch.cat(chunks, dim=0)
-                tensors[f"lat_{bkey}"] = lat
-                meta[bkey] = {"count": int(lat.shape[0]), "captions": buckets_caps[bkey]}
+            if total_imgs == 0:
+                print(f"[cache warn] {stem}: 0 matching images after filtering; skipping.", flush=True)
+            else:
+                tensors = {}
+                meta = {}
+                for bkey, chunks in buckets_lats.items():
+                    lat = torch.cat(chunks, dim=0)
+                    tensors[f"lat_{bkey}"] = lat
+                    meta[bkey] = {"count": int(lat.shape[0]), "captions": buckets_caps[bkey]}
 
-            # Atomic write (.tmp -> os.replace) so mid-write crashes never corrupt a cached shard
-            lat_tmp = cache_dir / f"{stem}_latents.safetensors.tmp"
-            meta_tmp = cache_dir / f"{stem}_meta.json.tmp"
-            save_file(tensors, str(lat_tmp))
-            meta_tmp.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
-            os.replace(lat_tmp, lat_path)
-            os.replace(meta_tmp, meta_path)
-            sz_mb = lat_path.stat().st_size / (1024**2)
-            print(f"[cache] Saved {stem}: {total_imgs} imgs across {len(meta)} AR buckets ({sz_mb:.1f} MB) in {time.time() - t0:.1f}s", flush=True)
-            cached_pairs.append((lat_path, meta_path))
+                # Atomic write (.tmp -> os.replace) so mid-write crashes never corrupt a cached shard
+                lat_tmp = cache_dir / f"{stem}_latents.safetensors.tmp"
+                meta_tmp = cache_dir / f"{stem}_meta.json.tmp"
+                save_file(tensors, str(lat_tmp))
+                meta_tmp.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+                os.replace(lat_tmp, lat_path)
+                os.replace(meta_tmp, meta_path)
+                sz_mb = lat_path.stat().st_size / (1024**2)
+                print(f"[cache] Saved {stem}: {total_imgs} imgs across {len(meta)} AR buckets ({sz_mb:.1f} MB) in {time.time() - t0:.1f}s", flush=True)
+                cached_pairs.append((lat_path, meta_path))
 
             # Remove downloaded raw tar from HF cache to save disk
             try:
@@ -478,6 +724,11 @@ def cache_wds_shards_to_flux2_latents(
                     real_tar.unlink()
             except Exception:
                 pass
+
+    # Free Danbooru metadata dict immediately before training starts
+    if id_to_cap is not None:
+        id_to_cap.clear()
+        del id_to_cap
 
     # Keep deterministic shard order matching shard_paths
     pair_by_stem = {lat_p.stem.replace("_latents", ""): (lat_p, meta_p) for lat_p, meta_p in cached_pairs}
@@ -843,8 +1094,15 @@ def load_val_prompts(prompts_file: str) -> list[str]:
 # 4. Main PoC Training Loop
 # ---------------------------------------------------------------------------
 def parse_args():
-    p = argparse.ArgumentParser(description="On-the-fly FLUX.2-VAE PoC trainer for HDM-340M on Anima WDS")
+    p = argparse.ArgumentParser(description="FLUX.2-VAE PoC trainer for HDM-340M (Anima WDS or real Danbooru2026)")
     p.add_argument("--hf_repo", type=str, default="Shio-Koube/anima-turbo-512-wds")
+    p.add_argument("--dataset_format", type=str, default="auto", choices=["auto", "wds", "danbooru2026"], help="Dataset format (auto detects nyanko-devs/danbooru2026)")
+    p.add_argument("--meta_parquet", type=str, default="", help="Optional local path to Danbooru2026 posts-snapshot.parquet")
+    p.add_argument("--danbooru_rating", type=str, default="g", help="Comma-separated allowed ratings for Danbooru2026 (e.g. 'g', 'g,s', or '' for all)")
+    p.add_argument("--danbooru_min_score", type=int, default=15, help="Minimum Danbooru post score filter")
+    p.add_argument("--danbooru_min_year", type=int, default=2018, help="Minimum post year filter for Danbooru2026 (0 = all years)")
+    p.add_argument("--danbooru_max_ar", type=float, default=2.5, help="Max aspect ratio for real images before skipping (avoids thin strips/4-koma)")
+    p.add_argument("--base_res", type=int, default=512, help="Shortest-side base resolution for AR buckets on real images")
     p.add_argument("--hdm_repo", type=str, default="KBlueLeaf/HDM-xut-340M-anime")
     p.add_argument("--flux2_vae_repo", type=str, default="black-forest-labs/FLUX.2-dev")
     p.add_argument("--flux2_vae_subfolder", type=str, default="vae")
@@ -958,12 +1216,27 @@ def main():
         vae.encoder = torch.compile(vae.encoder, mode="default", dynamic=True)
 
     # 2. Setup Data Source BEFORE loading Transformer/TextEncoder so VAE caching gets full VRAM
+    dataset_format = args.dataset_format
+    if dataset_format == "auto":
+        dataset_format = "danbooru2026" if "danbooru" in args.hf_repo.lower() else "wds"
+    ar_buckets = make_ar_buckets(args.base_res)
     shard_paths = list_wds_shards(args.hf_repo, args.num_shards, hf_token)
     use_cache = bool(args.cache_dir and args.cache_dir.strip())
     store = None
     stream_iter = None
+
+    def _load_db_meta():
+        return load_danbooru2026_captions(
+            hf_repo=args.hf_repo,
+            meta_parquet=args.meta_parquet,
+            rating_filter=args.danbooru_rating,
+            min_score=args.danbooru_min_score,
+            min_year=args.danbooru_min_year,
+            hf_token=hf_token,
+        )
+
     if use_cache:
-        print(f"[mode] CACHED FLUX.2 latents ({args.cache_dtype}) -> {args.cache_dir} ({len(shard_paths)} shards, max_ram_shards={args.max_ram_shards})", flush=True)
+        print(f"[mode] CACHED FLUX.2 latents ({args.cache_dtype}, format={dataset_format}) -> {args.cache_dir} ({len(shard_paths)} shards, max_ram_shards={args.max_ram_shards})", flush=True)
         cached_pairs = cache_wds_shards_to_flux2_latents(
             hf_repo=args.hf_repo,
             shard_paths=shard_paths,
@@ -977,10 +1250,15 @@ def main():
             vae_batch_size=args.vae_batch_size,
             cache_dtype=args.cache_dtype,
             decode_workers=args.decode_workers,
+            dataset_format=dataset_format,
+            danbooru_meta_loader=_load_db_meta if dataset_format == "danbooru2026" else None,
+            ar_buckets=ar_buckets,
+            max_ar=args.danbooru_max_ar,
         )
         store = ChunkedFlux2LatentStore(cached_pairs, max_ram_shards=args.max_ram_shards)
     else:
-        print(f"[mode] ZERO-DISK ON-THE-FLY FLUX.2 encoding: streaming {len(shard_paths)} shards ({args.num_workers} workers, queue={args.queue_size})...", flush=True)
+        id_to_cap = _load_db_meta() if dataset_format == "danbooru2026" else None
+        print(f"[mode] ZERO-DISK ON-THE-FLY FLUX.2 encoding (format={dataset_format}): streaming {len(shard_paths)} shards ({args.num_workers} workers, queue={args.queue_size})...", flush=True)
         stream_iter = prefetched_wds_batches(
             hf_repo=args.hf_repo,
             shard_paths=shard_paths,
@@ -989,6 +1267,10 @@ def main():
             tag_dropout=args.tag_dropout,
             num_workers=args.num_workers,
             queue_size=args.queue_size,
+            dataset_format=dataset_format,
+            id_to_cap=id_to_cap,
+            ar_buckets=ar_buckets,
+            max_ar=args.danbooru_max_ar,
         )
 
     # 3. Load Qwen3-0.6B Text Encoder + FLUX.2-adapted HDM-340M
