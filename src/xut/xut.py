@@ -464,17 +464,25 @@ class XUDiT(nn.Module):
             self.prev_tread_trns.grad_ckpt = grad_ckpt
             self.post_tread_trns.grad_ckpt = grad_ckpt
 
-    def compile_blocks(self, mode: str = "default", dynamic: bool = True):
+    def compile_blocks(
+        self,
+        mode: str = "default",
+        dynamic: bool = True,
+        activation_memory_budget: float | None = None,
+    ):
         """
-        Compile individual TransformerBlocks with symbolic sequence lengths (`dynamic=True`)
-        and raised Dynamo cache limit so multi-AR buckets + variable prompt lengths + selective
-        checkpointing never hit Dynamo's default 8-specialization fallback limit.
+        Compile individual TransformerBlocks with symbolic sequence lengths (`dynamic=True`),
+        raised Dynamo cache limit, and optional PyTorch Auto-SAC (`activation_memory_budget` in
+        `[0.0, 1.0]`, set via `torch._functorch.config` per pytorch/pytorch#161650).
         """
-        import torch._dynamo
-        torch._dynamo.config.cache_size_limit = max(getattr(torch._dynamo.config, "cache_size_limit", 8), 64)
-        if hasattr(torch._dynamo.config, "accumulated_cache_size_limit"):
-            torch._dynamo.config.accumulated_cache_size_limit = max(
-                torch._dynamo.config.accumulated_cache_size_limit, 256
+        from torch import _dynamo
+        if activation_memory_budget is not None:
+            from torch._functorch import config as functorch_config
+            functorch_config.activation_memory_budget = float(activation_memory_budget)
+        _dynamo.config.cache_size_limit = max(getattr(_dynamo.config, "cache_size_limit", 8), 64)
+        if hasattr(_dynamo.config, "accumulated_cache_size_limit"):
+            _dynamo.config.accumulated_cache_size_limit = max(
+                _dynamo.config.accumulated_cache_size_limit, 256
             )
         for blocks in self.backbone.enc_blocks:
             for i, blk in enumerate(blocks):

@@ -1208,6 +1208,7 @@ def parse_args():
     p.add_argument("--tag_vocab", type=str, default="", help="Optional local vocab.tsv or .json path for Tag PLE")
     p.add_argument("--tag_vocab_repo", type=str, default="Shio-Koube/danbooru2026-tags-uint32", help="HF dataset repo containing danbooru2026_tags_uint32.tar.zst (vocab.tsv)")
     p.add_argument("--grad_ckpt", type=str, default="auto", choices=["auto", "true", "half", "false"])
+    p.add_argument("--activation_memory_budget", type=float, default=0.5, help="PyTorch torch.compile Auto-SAC memory budget in [0.0, 1.0] via torch._functorch.config (0.5 = ~50%% less activation VRAM; 1.0 = off)")
     p.add_argument("--compile", action="store_true", default=True)
     p.add_argument("--no_compile", dest="compile", action="store_false")
     p.add_argument("--compile_te", action="store_true", default=True, help="torch.compile(text_encoder, dynamic=True) for faster Qwen3-0.6B encoding")
@@ -1249,8 +1250,10 @@ def main():
         vram_gb = 0.0
 
     if args.grad_ckpt == "auto":
-        min_vram_gb = 28.0 if args.tag_ple else 22.0
-        grad_ckpt = False if vram_gb >= min_vram_gb else "half"
+        if args.tag_ple:
+            grad_ckpt = False if vram_gb >= 40.0 else ("half" if vram_gb >= 22.0 else True)
+        else:
+            grad_ckpt = False if vram_gb >= 24.0 else "half"
     elif args.grad_ckpt == "true":
         grad_ckpt = True
     elif args.grad_ckpt == "half":
@@ -1394,8 +1397,12 @@ def main():
         model.tread_grid_size = args.tread_grid_size
         print(f"[tread] dropout_ratio={model.dropout_ratio} | grid_size={model.tread_grid_size}x{model.tread_grid_size} (stratified)" if model.tread_grid_size > 1 else f"[tread] dropout_ratio={model.dropout_ratio} | random", flush=True)
     if args.compile and device.type == "cuda":
-        print("Compiling XUDiT blocks (dynamic=True)...", flush=True)
-        model.compile_blocks(mode="default", dynamic=True)
+        act_budget = max(0.0, min(1.0, float(args.activation_memory_budget)))
+        print(
+            f"Compiling XUDiT blocks (dynamic=True, functorch.activation_memory_budget={act_budget})...",
+            flush=True,
+        )
+        model.compile_blocks(mode="default", dynamic=True, activation_memory_budget=act_budget)
 
     if args.val_prompts_file and Path(args.val_prompts_file).exists():
         val_prompts = load_val_prompts(args.val_prompts_file)
@@ -1564,6 +1571,9 @@ def main():
         if in_warmup and next_opt_step > args.warmup_patch_steps:
             in_warmup = False
             print(f"\n=== Stage 2: Unfreezing full XUDiT backbone at step {next_opt_step} (DeltaFM lambda={args.delta_fm_lambda}) ===", flush=True)
+            optimizer = None
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
             set_warmup_trainable(model, warmup=False)
             optimizer = build_mup_optimizer(
                 model,

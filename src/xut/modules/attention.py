@@ -83,7 +83,7 @@ class SelfAttention(nn.Module):
                 mask = mask[None, None]
             elif mask.ndim == 3:
                 mask = mask[:, None]
-            if n % 8 and self.xformers:
+            if n % 8:
                 align_n = math.ceil(n / 8) * 8
                 mask_align = torch.empty(
                     *mask.shape[:3], align_n, device=mask.device, dtype=mask.dtype
@@ -145,7 +145,7 @@ class CrossAttention(nn.Module):
                 mask = mask[None, None]
             elif mask.ndim == 3:
                 mask = mask[:, None]
-            if ctx_n % 8 and self.xformers:
+            if ctx_n % 8:
                 align_n = math.ceil(ctx_n / 8) * 8
                 mask_align = torch.empty(
                     *mask.shape[:3], align_n, device=mask.device, dtype=mask.dtype
