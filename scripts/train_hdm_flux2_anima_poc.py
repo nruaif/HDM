@@ -879,12 +879,119 @@ def clean_state_dict(sd: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     return out
 
 
+def parse_te_layers(spec: str, num_hidden_layers: int) -> list[int]:
+    """Parse comma-separated 1-indexed TE layers (supports negative indices like -1)."""
+    if not spec or not spec.strip():
+        return [num_hidden_layers]
+    out: list[int] = []
+    for raw in spec.split(","):
+        tok = raw.strip()
+        if not tok:
+            continue
+        idx = int(tok)
+        if idx < 0:
+            idx = num_hidden_layers + 1 + idx
+        if not (1 <= idx <= num_hidden_layers):
+            raise ValueError(f"TE layer index {tok!r} resolved to {idx}, outside [1, {num_hidden_layers}]")
+        if idx not in out:
+            out.append(idx)
+    return out or [num_hidden_layers]
+
+
+class MultiLayerTextEncoder(nn.Module):
+    """
+    Wraps Qwen3Model to extract and channel-concatenate multiple hidden layers (FLUX.2-Klein style):
+      - Final layer (`num_hidden_layers`) uses `last_hidden_state` directly (post Qwen3 final RMSNorm).
+      - Earlier layers apply parameter-free `F.rms_norm` to normalize LLM outlier magnitudes.
+      - Returns a single tensor `[B, L, K * hidden_size]` so `torch.compile(..., dynamic=True)` fuses cleanly.
+    """
+
+    def __init__(self, text_encoder: Qwen3Model, layers: list[int]):
+        super().__init__()
+        self.text_encoder = text_encoder
+        self.num_hidden_layers = int(text_encoder.config.num_hidden_layers)
+        self.layers = list(layers)
+        self.single_last = len(self.layers) == 1 and self.layers[0] == self.num_hidden_layers
+
+    def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
+        if self.single_last:
+            return self.text_encoder(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                use_cache=False,
+            ).last_hidden_state
+        out = self.text_encoder(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            use_cache=False,
+            output_hidden_states=True,
+        )
+        hs = out.hidden_states
+        chunks = []
+        for l_idx in self.layers:
+            if l_idx == self.num_hidden_layers:
+                chunks.append(out.last_hidden_state)
+            else:
+                h = hs[l_idx]
+                chunks.append(F.rms_norm(h, (h.size(-1),), eps=1e-6))
+        return torch.cat(chunks, dim=-1)
+
+
+def _adapt_ctx_proj_weight(
+    state_dict: dict[str, torch.Tensor],
+    model: XUDiT,
+    te_layers: list[int],
+    te_num_hidden_layers: int,
+    base_ctx_dim: int,
+) -> str | None:
+    """
+    Zero-loss adaptation of `ctx_proj.weight` between single-layer (`1024`) and multi-layer
+    (`K * 1024`): copies pretrained weights into the exact columns of the final layer (`28`)
+    and zero-initializes the intermediate-layer columns -> exact 0.0 Step-0 identity!
+    """
+    if model.ctx_proj is None or "ctx_proj.weight" not in state_dict:
+        return None
+    ckpt_w = state_dict["ctx_proj.weight"]
+    tgt_w = model.ctx_proj.weight
+    if ckpt_w.shape == tgt_w.shape:
+        return None
+    if ckpt_w.shape[0] == tgt_w.shape[0] and ckpt_w.shape[1] == base_ctx_dim and tgt_w.shape[1] == base_ctx_dim * len(te_layers):
+        w_new = torch.zeros(tgt_w.shape, dtype=ckpt_w.dtype)
+        last_slot = te_layers.index(te_num_hidden_layers) if te_num_hidden_layers in te_layers else (len(te_layers) - 1)
+        s = last_slot * base_ctx_dim
+        w_new[:, s : s + base_ctx_dim] = ckpt_w
+        state_dict["ctx_proj.weight"] = w_new
+        return f"expanded ctx_proj {tuple(ckpt_w.shape)} -> {tuple(w_new.shape)} (layer {te_layers[last_slot]} slot={last_slot}, others zero-init)"
+    if ckpt_w.shape[0] == tgt_w.shape[0] and tgt_w.shape[1] == base_ctx_dim and ckpt_w.shape[1] % base_ctx_dim == 0:
+        state_dict["ctx_proj.weight"] = ckpt_w[:, -base_ctx_dim:].clone()
+        return f"sliced ctx_proj {tuple(ckpt_w.shape)} -> {tuple(tgt_w.shape)} (last layer columns)"
+    return None
+
+
+def _is_mmdit_txt_key(key: str) -> bool:
+    return (
+        "_txt" in key
+        and (
+            ".attn_txt_" in key
+            or ".attn_pre_norm_txt." in key
+            or ".mlp_txt." in key
+            or ".mlp_pre_norm_txt." in key
+            or ".xattn_txt_" in key
+            or ".xattn_pre_norm_txt." in key
+        )
+    )
+
+
 def load_hdm_for_flux2(
     hdm_repo: str,
     device: torch.device,
     grad_ckpt: str | bool = "half",
     resume_path: str = "",
     tag_ple_config: dict | None = None,
+    mmdit_layers: int = 0,
+    mmdit_separate_attn: bool = True,
+    te_layers: list[int] | None = None,
+    te_num_hidden_layers: int = 28,
 ) -> XUDiT:
     cfg_path = hf_hub_download(hdm_repo, "transformer/config.json")
     cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
@@ -893,39 +1000,73 @@ def load_hdm_for_flux2(
             cfg.pop(k)
 
     # Adapt patch interface to FLUX.2 patchified latents: [B, 128, H/16, W/16]
+    base_ctx_dim = int(cfg["ctx_dim"])
+    te_layers = te_layers or [te_num_hidden_layers]
     cfg["input_dim"] = 128
     cfg["patch_size"] = 1
+    cfg["ctx_dim"] = base_ctx_dim * len(te_layers)
     if tag_ple_config is not None:
         cfg["tag_ple_config"] = tag_ple_config
+    if mmdit_layers > 0:
+        cfg["mmdit_layers"] = int(mmdit_layers)
+        cfg["mmdit_separate_attn"] = bool(mmdit_separate_attn)
 
     model = XUDiT(**cfg)
 
     if resume_path:
         raw_sd = load_file(resume_path, device="cpu")
         state_dict = clean_state_dict(raw_sd)
+        ctx_msg = _adapt_ctx_proj_weight(state_dict, model, te_layers, te_num_hidden_layers, base_ctx_dim)
+
         has_ple_in_ckpt = any(k.startswith("tag_ple.") for k in state_dict)
-        if tag_ple_config is not None and not has_ple_in_ckpt:
+        has_mmdit_in_ckpt = any(_is_mmdit_txt_key(k) for k in state_dict)
+        dropped_ple = 0
+        dropped_mmdit = 0
+        if tag_ple_config is None and has_ple_in_ckpt:
+            prev_n = len(state_dict)
+            state_dict = {k: v for k, v in state_dict.items() if not k.startswith("tag_ple.")}
+            dropped_ple = prev_n - len(state_dict)
+        if mmdit_layers == 0 and has_mmdit_in_ckpt:
+            prev_n = len(state_dict)
+            state_dict = {k: v for k, v in state_dict.items() if not _is_mmdit_txt_key(k)}
+            dropped_mmdit = prev_n - len(state_dict)
+
+        need_relaxed = (
+            (tag_ple_config is not None and not has_ple_in_ckpt)
+            or (mmdit_layers > 0 and not has_mmdit_in_ckpt)
+        )
+        if need_relaxed:
             missing, unexpected = model.load_state_dict(state_dict, strict=False)
-            non_ple_missing = [k for k in missing if not k.startswith("tag_ple.")]
-            assert not non_ple_missing and not unexpected, (
-                f"Checkpoint mismatch while attaching Tag PLE: missing={non_ple_missing}, unexpected={unexpected}"
+            bad_missing = [
+                k for k in missing if not (k.startswith("tag_ple.") or _is_mmdit_txt_key(k))
+            ]
+            assert not bad_missing and not unexpected, (
+                f"Checkpoint mismatch while upgrading checkpoint: missing={bad_missing}, unexpected={unexpected}"
             )
-            print(
-                f"Resumed pre-PLE FLUX.2 checkpoint from {resume_path} and attached fresh Tag PLE "
-                f"({len(missing)} keys, zero-init alpha, grad_ckpt={grad_ckpt}).",
-                flush=True,
-            )
-        elif tag_ple_config is None and has_ple_in_ckpt:
-            filtered_sd = {k: v for k, v in state_dict.items() if not k.startswith("tag_ple.")}
-            dropped_n = len(state_dict) - len(filtered_sd)
-            model.load_state_dict(filtered_sd, strict=True)
-            print(
-                f"Resumed FLUX.2-adapted HDM-340M from {resume_path} (dropped {dropped_n} Tag PLE keys since --tag_ple is off, grad_ckpt={grad_ckpt}).",
-                flush=True,
-            )
+            n_cloned = model.clone_mmdit_txt_from_img() if (mmdit_layers > 0 and not has_mmdit_in_ckpt) else 0
+            notes = []
+            if n_cloned:
+                notes.append(f"cloned {n_cloned} MMDiT text stream(s) from pretrained img weights (0.0 Step-0 loss)")
+            if tag_ple_config is not None and not has_ple_in_ckpt:
+                notes.append("attached fresh Tag PLE (alpha=0)")
+            if ctx_msg:
+                notes.append(ctx_msg)
+            if dropped_ple:
+                notes.append(f"dropped {dropped_ple} Tag PLE keys")
+            if dropped_mmdit:
+                notes.append(f"dropped {dropped_mmdit} MMDiT txt keys")
+            print(f"Resumed FLUX.2 checkpoint from {resume_path} ({'; '.join(notes)}; grad_ckpt={grad_ckpt}).", flush=True)
         else:
             model.load_state_dict(state_dict, strict=True)
-            print(f"Resumed FLUX.2-adapted HDM-340M from {resume_path} (grad_ckpt={grad_ckpt}).", flush=True)
+            extra = []
+            if ctx_msg:
+                extra.append(ctx_msg)
+            if dropped_ple:
+                extra.append(f"dropped {dropped_ple} Tag PLE keys")
+            if dropped_mmdit:
+                extra.append(f"dropped {dropped_mmdit} MMDiT txt keys")
+            suffix = f" ({'; '.join(extra)})" if extra else ""
+            print(f"Resumed FLUX.2-adapted HDM-340M from {resume_path}{suffix} (grad_ckpt={grad_ckpt}).", flush=True)
     else:
         ckpt_path = hf_hub_download(hdm_repo, "transformer/diffusion_pytorch_model.safetensors")
         raw_sd = clean_state_dict(load_file(ckpt_path, device="cpu"))
@@ -934,23 +1075,37 @@ def load_hdm_for_flux2(
             if k.startswith("in_patch.") or k.startswith("out_patch."):
                 continue
             state_dict[k] = v
+        ctx_msg = _adapt_ctx_proj_weight(state_dict, model, te_layers, te_num_hidden_layers, base_ctx_dim)
         missing, unexpected = model.load_state_dict(state_dict, strict=False)
-        patch_missing = [k for k in missing if not k.startswith("tag_ple.")]
+        n_cloned = model.clone_mmdit_txt_from_img() if mmdit_layers > 0 else 0
+        patch_missing = [k for k in missing if not (k.startswith("tag_ple.") or _is_mmdit_txt_key(k))]
         ple_missing = [k for k in missing if k.startswith("tag_ple.")]
+        mmdit_missing = [k for k in missing if _is_mmdit_txt_key(k)]
         print(f"Loaded pretrained HDM-340M backbone from {hdm_repo} -> adapted to FLUX.2 (128ch, p=1).", flush=True)
         print(f"  Re-initialized patch layers ({len(patch_missing)} keys): {patch_missing}", flush=True)
+        if ctx_msg:
+            print(f"  Multi-layer TE: {ctx_msg}", flush=True)
+        if mmdit_missing:
+            print(f"  Initialized {n_cloned} MMDiT block(s) ({len(mmdit_missing)} txt keys cloned 1:1 from img stream).", flush=True)
         if ple_missing:
             print(f"  Initialized Gemma-4-E2B Tag PLE ({len(ple_missing)} keys, alpha=0).", flush=True)
         if unexpected:
             print(f"  Unexpected keys: {unexpected}", flush=True)
 
+    mm_mode = "separate-attn" if getattr(model, "mmdit_separate_attn", True) else "joint-attn"
+    tot_p = sum(p.numel() for p in model.parameters())
     if model.tag_ple is not None:
-        tot_p = sum(p.numel() for p in model.parameters())
         tbl_p = model.tag_ple.base_emb.weight.numel() + model.tag_ple.ple_emb.weight.numel()
         act_p = tot_p - tbl_p
         print(
-            f"[tag-ple] Active compute: {act_p / 1e6:.2f}M | Lookup tables (0-FLOP): {tbl_p / 1e6:.2f}M | "
-            f"Total: {tot_p / 1e6:.2f}M (V={model.tag_ple.vocab_size:,}, L={model.tag_ple.num_layers}, d_ple={model.tag_ple.d_ple})",
+            f"[arch] Active: {act_p / 1e6:.2f}M | PLE tables (0-FLOP): {tbl_p / 1e6:.2f}M | "
+            f"Total: {tot_p / 1e6:.2f}M | mmdit_layers={model.mmdit_layers} ({mm_mode}) | te_layers={te_layers} (ctx_dim={model.ctx_dim})",
+            flush=True,
+        )
+    else:
+        print(
+            f"[arch] Total: {tot_p / 1e6:.2f}M | mmdit_layers={model.mmdit_layers} ({mm_mode}) | "
+            f"te_layers={te_layers} (ctx_dim={model.ctx_dim})",
             flush=True,
         )
 
@@ -1051,13 +1206,23 @@ def set_warmup_trainable(model: XUDiT, warmup: bool, num_edge_layers: int = 2):
     ]
     if getattr(model, "tag_ple", None) is not None:
         unfrozen_modules.append(("tag_ple", model.tag_ple))
+    if getattr(model, "ctx_proj", None) is not None and model.ctx_proj.in_features > model.ctx_proj.out_features:
+        unfrozen_modules.append(("ctx_proj", model.ctx_proj))
     unfrozen_param_ids = {id(p) for _, mod in unfrozen_modules for p in mod.parameters()}
+    mmdit_txt_count = 0
+    if getattr(model, "mmdit_layers", 0) > 0:
+        for pname, param in model.named_parameters():
+            if _is_mmdit_txt_key(pname):
+                unfrozen_param_ids.add(id(param))
+                mmdit_txt_count += 1
     for param in model.parameters():
         param.requires_grad_(id(param) in unfrozen_param_ids)
 
     n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
     n_all = sum(p.numel() for p in model.parameters())
     names = [name for name, _ in unfrozen_modules]
+    if mmdit_txt_count:
+        names.append(f"mmdit_txt({model.mmdit_layers}L)")
     print(
         f"[trainable] Stage 1 warmup: unfroze {n_train / 1e6:.2f}M / {n_all / 1e6:.2f}M params -> {names}",
         flush=True,
@@ -1105,13 +1270,11 @@ def run_validation(
         pos_emb = text_encoder(
             input_ids=pos_tok.input_ids.to(device),
             attention_mask=pos_tok.attention_mask.to(device),
-            use_cache=False,
-        ).last_hidden_state
+        )
         neg_emb = text_encoder(
             input_ids=neg_tok.input_ids.to(device),
             attention_mask=neg_tok.attention_mask.to(device),
-            use_cache=False,
-        ).last_hidden_state
+        )
 
     lat_h, lat_w = resolution // 16, resolution // 16
     gen = torch.Generator(device=device).manual_seed(seed)
@@ -1217,6 +1380,10 @@ def parse_args():
     p.add_argument("--delta_fm_lambda", type=float, default=0.0, help="Contrastive Flow Matching (DeltaFM) weight after patch warmup (0.0 = disabled; try 0.05 to enable)")
     p.add_argument("--tag_dropout", type=float, default=0.1)
     p.add_argument("--max_ctx_len", type=int, default=128)
+    p.add_argument("--te_layers", type=str, default="10,19,28", help="Comma-separated 1-indexed Qwen3 layers to extract & concat (e.g. '10,19,28' = 3-layer FLUX.2-Klein style; '28' or '-1' = final layer only)")
+    p.add_argument("--mmdit_layers", type=int, default=4, help="Convert first N transformer layers to double-stream MMDiT (cloned 1:1 from pretrained weights; 0 = disabled)")
+    p.add_argument("--mmdit_separate_attn", action="store_true", default=True, help="Keep image & text self-attention completely separate in MMDiT layers and only concat into 1 sequence at single-stream layers (default True)")
+    p.add_argument("--mmdit_joint_attn", dest="mmdit_separate_attn", action="store_false", help="Use joint image+text attention inside MMDiT layers (exact 0.0 Step-0 identity)")
     p.add_argument("--tag_ple", action="store_true", default=False, help="Enable Gemma-4-E2B Per-Layer Tag Embeddings concatenated into XUDiT alongside Qwen3 (opt-in)")
     p.add_argument("--no_tag_ple", dest="tag_ple", action="store_false")
     p.add_argument("--tag_ple_vocab_size", type=int, default=65536, help="Canonical Danbooru tag vocab size (including <pad>)")
@@ -1372,17 +1539,25 @@ def main():
             max_ar=args.danbooru_max_ar,
         )
 
-    # 3. Load Qwen3-0.6B Text Encoder + FLUX.2-adapted HDM-340M
+    # 3. Load Qwen3-0.6B Text Encoder (multi-layer extraction) + FLUX.2-adapted HDM-340M
     tokenizer = AutoTokenizer.from_pretrained(args.hdm_repo, subfolder="tokenizer")
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-    text_encoder = Qwen3Model.from_pretrained(
+    raw_text_encoder = Qwen3Model.from_pretrained(
         args.hdm_repo, subfolder="text_encoder", torch_dtype=amp_dtype
     ).to(device).eval().requires_grad_(False)
+    te_num_layers = int(raw_text_encoder.config.num_hidden_layers)
+    te_layers = parse_te_layers(args.te_layers, te_num_layers)
+    text_encoder: nn.Module = MultiLayerTextEncoder(raw_text_encoder, te_layers).to(device).eval().requires_grad_(False)
+    print(
+        f"[te] Qwen3-0.6B multi-layer extraction: layers={te_layers}/{te_num_layers} "
+        f"(out_dim={int(raw_text_encoder.config.hidden_size) * len(te_layers)})",
+        flush=True,
+    )
     if args.compile_te and device.type == "cuda":
         from torch import _dynamo
         _dynamo.config.cache_size_limit = max(getattr(_dynamo.config, "cache_size_limit", 8), 64)
-        print("Compiling Qwen3-0.6B text encoder (dynamic=True, use_cache=False)...", flush=True)
+        print("Compiling Qwen3-0.6B multi-layer text encoder (dynamic=True, use_cache=False)...", flush=True)
         text_encoder = torch.compile(text_encoder, mode="default", dynamic=True)
 
     use_sparse_ple = bool(args.tag_ple and amp_dtype != torch.float16)
@@ -1403,6 +1578,10 @@ def main():
         grad_ckpt=grad_ckpt,
         resume_path=args.resume,
         tag_ple_config=tag_ple_config,
+        mmdit_layers=args.mmdit_layers,
+        mmdit_separate_attn=args.mmdit_separate_attn,
+        te_layers=te_layers,
+        te_num_hidden_layers=te_num_layers,
     )
     tag_vocab = None
     if args.tag_ple:
@@ -1571,8 +1750,7 @@ def main():
             ctx = text_encoder(
                 input_ids=input_ids.to(device, non_blocking=True),
                 attention_mask=attention_mask.to(device, non_blocking=True),
-                use_cache=False,
-            ).last_hidden_state
+            )
 
         tag_ids_gpu = tag_ids.to(device, non_blocking=True) if tag_ids is not None else None
         pos_map = get_pos_map(h_px, w_px, b)
@@ -1651,6 +1829,9 @@ def main():
                     "tag": tag,
                     "latest": latest_path.name,
                     "tag_ple_config": tag_ple_config,
+                    "mmdit_layers": args.mmdit_layers,
+                    "mmdit_separate_attn": args.mmdit_separate_attn,
+                    "te_layers": te_layers,
                 },
                 indent=2,
             ),

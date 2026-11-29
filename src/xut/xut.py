@@ -4,7 +4,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from .modules.norm import RMSNorm
-from .modules.transformer import TransformerBlock
+from .modules.transformer import TransformerBlock, MMDiTBlock
 from .modules.patch import PatchEmbed, UnPatch
 from .modules.axial_rope import make_axial_pos
 from .modules.time_emb import TimestepEmbedding
@@ -38,11 +38,29 @@ class TBackBone(nn.Module):
         use_adaln=False,
         use_shared_adaln=False,
         use_dyt=False,
+        mmdit_layers=0,
+        mmdit_separate_attn=True,
+        last_block_context_pre_only=False,
     ):
         super().__init__()
+        self._block_is_mmdit = [i < mmdit_layers for i in range(depth)]
         self.blocks = nn.ModuleList(
             [
-                TransformerBlock(
+                MMDiTBlock(
+                    dim,
+                    ctx_dim,
+                    heads,
+                    dim_head,
+                    mlp_dim,
+                    pos_dim,
+                    use_adaln,
+                    use_shared_adaln,
+                    norm_layer=DyT if use_dyt else RMSNorm,
+                    context_pre_only=(last_block_context_pre_only and i == depth - 1),
+                    separate_attn=mmdit_separate_attn,
+                )
+                if i < mmdit_layers
+                else TransformerBlock(
                     dim,
                     ctx_dim,
                     heads,
@@ -53,7 +71,7 @@ class TBackBone(nn.Module):
                     use_shared_adaln,
                     norm_layer=DyT if use_dyt else RMSNorm,
                 )
-                for _ in range(depth)
+                for i in range(depth)
             ]
         )
         self.grad_ckpt = False
@@ -83,6 +101,7 @@ class TBackBone(nn.Module):
         y=None,
         shared_adaln=None,
         ple_state=None,
+        txt_len: int = 0,
     ):
         if pos_map is not None:
             assert pos_map.size(1) == x.size(1)
@@ -91,21 +110,40 @@ class TBackBone(nn.Module):
             if ple_state is not None:
                 x = _inject_ple(x, ple_state, idx)
             do_ckpt = (self.grad_ckpt is True) or (self.grad_ckpt == "half" and idx % 2 == 0)
+            is_mm = self._block_is_mmdit[idx]
             if do_ckpt:
-                x = checkpoint(
-                    block,
-                    x,
-                    ctx,
-                    pos_map,
-                    None,
-                    y,
-                    x_mask,
-                    ctx_mask,
-                    shared_adaln,
-                    use_reentrant=False,
-                )
+                if is_mm:
+                    x = checkpoint(
+                        block,
+                        x,
+                        ctx,
+                        pos_map,
+                        None,
+                        y,
+                        x_mask,
+                        ctx_mask,
+                        shared_adaln,
+                        txt_len,
+                        use_reentrant=False,
+                    )
+                else:
+                    x = checkpoint(
+                        block,
+                        x,
+                        ctx,
+                        pos_map,
+                        None,
+                        y,
+                        x_mask,
+                        ctx_mask,
+                        shared_adaln,
+                        use_reentrant=False,
+                    )
             else:
-                x = block(x, ctx, pos_map, None, y, x_mask, ctx_mask, shared_adaln)
+                if is_mm:
+                    x = block(x, ctx, pos_map, None, y, x_mask, ctx_mask, shared_adaln, txt_len)
+                else:
+                    x = block(x, ctx, pos_map, None, y, x_mask, ctx_mask, shared_adaln)
 
         return x
 
@@ -130,6 +168,9 @@ class XUTBackBone(nn.Module):
         use_adaln=False,
         use_shared_adaln=False,
         use_dyt=False,
+        mmdit_layers=0,
+        mmdit_separate_attn=True,
+        last_block_context_pre_only=False,
     ):
         super().__init__()
         if isiterable(enc_blocks):
@@ -143,43 +184,69 @@ class XUTBackBone(nn.Module):
         else:
             dec_blocks = [int(dec_blocks)] * depth
 
+        total_bb_blocks = sum(enc_blocks) + sum(dec_blocks)
+        flat_idx = 0
+
         self.enc_blocks = nn.ModuleList()
+        self._enc_is_mmdit: list[list[bool]] = []
         for i in range(depth):
-            blocks = [
-                TransformerBlock(
-                    dim,
-                    ctx_dim,
-                    heads,
-                    dim_head,
-                    mlp_dim,
-                    pos_dim,
-                    use_adaln,
-                    use_shared_adaln,
-                    norm_layer=DyT if use_dyt else RMSNorm,
+            blocks = []
+            flags = []
+            for _ in range(enc_blocks[i]):
+                is_mm = flat_idx < mmdit_layers
+                blk_cls = MMDiTBlock if is_mm else TransformerBlock
+                kwargs = dict(norm_layer=DyT if use_dyt else RMSNorm)
+                if is_mm:
+                    kwargs["context_pre_only"] = last_block_context_pre_only and (flat_idx == total_bb_blocks - 1)
+                    kwargs["separate_attn"] = mmdit_separate_attn
+                blocks.append(
+                    blk_cls(
+                        dim,
+                        ctx_dim,
+                        heads,
+                        dim_head,
+                        mlp_dim,
+                        pos_dim,
+                        use_adaln,
+                        use_shared_adaln,
+                        **kwargs,
+                    )
                 )
-                for _ in range(enc_blocks[i])
-            ]
+                flags.append(is_mm)
+                flat_idx += 1
             self.enc_blocks.append(nn.ModuleList(blocks))
+            self._enc_is_mmdit.append(flags)
 
         self.dec_ctx = dec_ctx
         self.dec_blocks = nn.ModuleList()
+        self._dec_is_mmdit: list[list[bool]] = []
         for i in range(depth):
-            blocks = [
-                TransformerBlock(
-                    dim,
-                    dim if bid == 0 else ctx_dim if dec_ctx else None,
-                    heads,
-                    dim_head,
-                    mlp_dim,
-                    pos_dim,
-                    use_adaln,
-                    use_shared_adaln,
-                    ctx_from_self=bid == 0,
-                    norm_layer=DyT if use_dyt else RMSNorm,
+            blocks = []
+            flags = []
+            for bid in range(dec_blocks[i]):
+                is_mm = flat_idx < mmdit_layers
+                blk_cls = MMDiTBlock if is_mm else TransformerBlock
+                kwargs = dict(ctx_from_self=bid == 0, norm_layer=DyT if use_dyt else RMSNorm)
+                if is_mm:
+                    kwargs["context_pre_only"] = last_block_context_pre_only and (flat_idx == total_bb_blocks - 1)
+                    kwargs["separate_attn"] = mmdit_separate_attn
+                blocks.append(
+                    blk_cls(
+                        dim,
+                        dim if bid == 0 else ctx_dim if dec_ctx else None,
+                        heads,
+                        dim_head,
+                        mlp_dim,
+                        pos_dim,
+                        use_adaln,
+                        use_shared_adaln,
+                        **kwargs,
+                    )
                 )
-                for bid in range(dec_blocks[i])
-            ]
+                flags.append(is_mm)
+                flat_idx += 1
             self.dec_blocks.append(nn.ModuleList(blocks))
+            self._dec_is_mmdit.append(flags)
 
         self.grad_ckpt = False
 
@@ -209,89 +276,159 @@ class XUTBackBone(nn.Module):
         shared_adaln=None,
         return_enc_out=False,
         ple_state=None,
+        txt_len: int = 0,
     ):
         if pos_map is not None:
             assert pos_map.size(1) == x.size(1)
 
         self_ctx = []
         b_counter = 0
-        for blocks in self.enc_blocks:
-            for block in blocks:
+        for s_idx, blocks in enumerate(self.enc_blocks):
+            for b_idx, block in enumerate(blocks):
                 if ple_state is not None:
                     x = _inject_ple(x, ple_state, b_counter)
                 do_ckpt = (self.grad_ckpt is True) or (self.grad_ckpt == "half" and b_counter % 2 == 0)
+                is_mm = self._enc_is_mmdit[s_idx][b_idx]
                 b_counter += 1
                 if do_ckpt:
-                    x = checkpoint(
-                        block,
-                        x,
-                        ctx,
-                        pos_map,
-                        None,
-                        y,
-                        x_mask,
-                        ctx_mask,
-                        shared_adaln,
-                        use_reentrant=False,
-                    )
+                    if is_mm:
+                        x = checkpoint(
+                            block,
+                            x,
+                            ctx,
+                            pos_map,
+                            None,
+                            y,
+                            x_mask,
+                            ctx_mask,
+                            shared_adaln,
+                            txt_len,
+                            use_reentrant=False,
+                        )
+                    else:
+                        x = checkpoint(
+                            block,
+                            x,
+                            ctx,
+                            pos_map,
+                            None,
+                            y,
+                            x_mask,
+                            ctx_mask,
+                            shared_adaln,
+                            use_reentrant=False,
+                        )
                 else:
-                    x = block(x, ctx, pos_map, None, y, x_mask, ctx_mask, shared_adaln)
+                    if is_mm:
+                        x = block(x, ctx, pos_map, None, y, x_mask, ctx_mask, shared_adaln, txt_len)
+                    else:
+                        x = block(x, ctx, pos_map, None, y, x_mask, ctx_mask, shared_adaln)
             self_ctx.append(x)
         enc_out = x
 
-        for blocks in self.dec_blocks:
+        for s_idx, blocks in enumerate(self.dec_blocks):
             first_block = blocks[0]
             if ple_state is not None:
                 x = _inject_ple(x, ple_state, b_counter)
             do_ckpt = (self.grad_ckpt is True) or (self.grad_ckpt == "half" and b_counter % 2 == 0)
+            is_mm0 = self._dec_is_mmdit[s_idx][0]
             b_counter += 1
             if do_ckpt:
-                x = checkpoint(
-                    first_block,
-                    x,
-                    self_ctx[-1],
-                    pos_map,
-                    pos_map,
-                    y,
-                    x_mask,
-                    ctx_mask,
-                    shared_adaln,
-                    use_reentrant=False,
-                )
-            else:
-                x = first_block(
-                    x, self_ctx[-1], pos_map, pos_map, y, x_mask, ctx_mask, shared_adaln
-                )
-
-            for block in blocks[1:]:
-                if ple_state is not None:
-                    x = _inject_ple(x, ple_state, b_counter)
-                do_ckpt = (self.grad_ckpt is True) or (self.grad_ckpt == "half" and b_counter % 2 == 0)
-                b_counter += 1
-                if do_ckpt:
+                if is_mm0:
                     x = checkpoint(
-                        block,
+                        first_block,
                         x,
-                        ctx if self.dec_ctx else None,
+                        self_ctx[-1],
                         pos_map,
-                        None,
+                        pos_map,
+                        y,
+                        x_mask,
+                        ctx_mask,
+                        shared_adaln,
+                        txt_len,
+                        use_reentrant=False,
+                    )
+                else:
+                    x = checkpoint(
+                        first_block,
+                        x,
+                        self_ctx[-1],
+                        pos_map,
+                        pos_map,
                         y,
                         x_mask,
                         ctx_mask,
                         shared_adaln,
                         use_reentrant=False,
                     )
-                else:
-                    x = block(
-                        x,
-                        ctx if self.dec_ctx else None,
-                        pos_map,
-                        None,
-                        y,
-                        x_mask,
-                        ctx_mask,
-                        shared_adaln,
+            else:
+                if is_mm0:
+                    x = first_block(
+                        x, self_ctx[-1], pos_map, pos_map, y, x_mask, ctx_mask, shared_adaln, txt_len
                     )
+                else:
+                    x = first_block(
+                        x, self_ctx[-1], pos_map, pos_map, y, x_mask, ctx_mask, shared_adaln
+                    )
+
+            for b_idx, block in enumerate(blocks[1:], start=1):
+                if ple_state is not None:
+                    x = _inject_ple(x, ple_state, b_counter)
+                do_ckpt = (self.grad_ckpt is True) or (self.grad_ckpt == "half" and b_counter % 2 == 0)
+                is_mm = self._dec_is_mmdit[s_idx][b_idx]
+                b_counter += 1
+                if do_ckpt:
+                    if is_mm:
+                        x = checkpoint(
+                            block,
+                            x,
+                            ctx if self.dec_ctx else None,
+                            pos_map,
+                            None,
+                            y,
+                            x_mask,
+                            ctx_mask,
+                            shared_adaln,
+                            txt_len,
+                            use_reentrant=False,
+                        )
+                    else:
+                        x = checkpoint(
+                            block,
+                            x,
+                            ctx if self.dec_ctx else None,
+                            pos_map,
+                            None,
+                            y,
+                            x_mask,
+                            ctx_mask,
+                            shared_adaln,
+                            use_reentrant=False,
+                        )
+                else:
+                    if is_mm:
+                        x = block(
+                            x,
+                            ctx if self.dec_ctx else None,
+                            pos_map,
+                            None,
+                            y,
+                            x_mask,
+                            ctx_mask,
+                            shared_adaln,
+                            txt_len,
+                        )
+                    else:
+                        x = block(
+                            x,
+                            ctx if self.dec_ctx else None,
+                            pos_map,
+                            None,
+                            y,
+                            x_mask,
+                            ctx_mask,
+                            shared_adaln,
+                        )
 
         if return_enc_out:
             return x, enc_out
@@ -325,8 +462,17 @@ class XUDiT(nn.Module):
         addon_info_embs_dim=None,
         tread_config=None,
         tag_ple_config=None,
+        mmdit_layers=0,
+        mmdit_separate_attn=True,
     ):
         super().__init__()
+        self.mmdit_layers = int(mmdit_layers or 0)
+        self.mmdit_separate_attn = bool(mmdit_separate_attn)
+        prev_d = int(tread_config["prev_trns_depth"]) if tread_config is not None else 0
+        post_d = int(tread_config["post_trns_depth"]) if tread_config is not None else 0
+        prev_mmdit = min(self.mmdit_layers, prev_d) if tread_config is not None else 0
+        bb_mmdit = max(0, self.mmdit_layers - prev_d)
+
         self.backbone = XUTBackBone(
             dim,
             None if concat_ctx else ctx_dim,
@@ -341,7 +487,14 @@ class XUDiT(nn.Module):
             use_shared_adaln=shared_adaln,
             dec_ctx=dec_ctx,
             use_dyt=use_dyt,
+            mmdit_layers=bb_mmdit,
+            mmdit_separate_attn=self.mmdit_separate_attn,
+            last_block_context_pre_only=(tread_config is None),
         )
+        bb_total = sum(len(b) for b in self.backbone.enc_blocks) + sum(
+            len(b) for b in self.backbone.dec_blocks
+        )
+        post_mmdit = max(0, bb_mmdit - bb_total)
 
         self.use_tread = False
         self.tread_grid_size = 0
@@ -356,10 +509,12 @@ class XUDiT(nn.Module):
                 dim_head,
                 mlp_dim,
                 2,
-                tread_config["prev_trns_depth"],
+                prev_d,
                 use_adaln=True,
                 use_shared_adaln=shared_adaln,
                 use_dyt=use_dyt,
+                mmdit_layers=prev_mmdit,
+                mmdit_separate_attn=self.mmdit_separate_attn,
             )
             self.post_tread_trns = TBackBone(
                 dim,
@@ -368,10 +523,13 @@ class XUDiT(nn.Module):
                 dim_head,
                 mlp_dim,
                 2,
-                tread_config["post_trns_depth"],
+                post_d,
                 use_adaln=True,
                 use_shared_adaln=shared_adaln,
                 use_dyt=use_dyt,
+                mmdit_layers=post_mmdit,
+                mmdit_separate_attn=self.mmdit_separate_attn,
+                last_block_context_pre_only=True,
             )
 
         self.patch_size = patch_size
@@ -450,6 +608,17 @@ class XUDiT(nn.Module):
             self.tag_ple = None
 
         self.init_weight()
+        if self.mmdit_layers > 0:
+            self.clone_mmdit_txt_from_img()
+
+    def clone_mmdit_txt_from_img(self) -> int:
+        """Clone image-stream weights into text-stream weights on all MMDiT blocks (0.0 Step-0 loss)."""
+        count = 0
+        for mod in self.modules():
+            if isinstance(mod, MMDiTBlock):
+                mod.clone_img_to_txt()
+                count += 1
+        return count
 
     def init_weight(self):
         if isinstance(self.out_patch.proj, nn.Linear):
@@ -670,6 +839,7 @@ class XUDiT(nn.Module):
             )
 
         full_length = x.size(1)
+        txt_len = full_length - length
         xt_selection_length = length
         bb_x_mask = full_x_mask
         if self.use_tread:
@@ -681,6 +851,7 @@ class XUDiT(nn.Module):
                 y=t_emb,
                 shared_adaln=shared_adaln_state,
                 ple_state=ple_state_prev,
+                txt_len=txt_len,
             )
             rate = tread_rate if tread_rate is not None else (self.dropout_ratio if self.training else 0.0)
             if rate and rate > 0.0:
@@ -730,6 +901,7 @@ class XUDiT(nn.Module):
             shared_adaln=shared_adaln_state,
             return_enc_out=return_enc_out,
             ple_state=ple_state_bb,
+            txt_len=txt_len,
         )
         if return_enc_out:
             backbone_out, enc_out = backbone_out
@@ -752,6 +924,7 @@ class XUDiT(nn.Module):
                 y=t_emb,
                 shared_adaln=shared_adaln_state,
                 ple_state=ple_state_post,
+                txt_len=txt_len,
             )
         else:
             out = backbone_out
