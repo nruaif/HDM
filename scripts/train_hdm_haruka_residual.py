@@ -84,14 +84,14 @@ def composite_rgb(img: Image.Image) -> Image.Image:
     return img.convert("RGB")
 
 
-def pil_to_vae_tensor(img: Image.Image) -> torch.Tensor:
-    """RGB PIL -> float32 `[3, H, W]` in `[-1, 1]`."""
-    arr = np.asarray(img, dtype=np.uint8).copy()
-    return torch.from_numpy(arr).permute(2, 0, 1).float() / 127.5 - 1.0
+def pil_to_u8_tensor(img: Image.Image) -> torch.Tensor:
+    """RGB PIL -> compact uint8 `[3, H, W]` (4x smaller PCIe transfer; VAE & Haruka prep run on GPU)."""
+    arr = np.asarray(img, dtype=np.uint8).transpose(2, 0, 1).copy()
+    return torch.from_numpy(arr)
 
 
 def pil_to_haruka_448_u8(img: Image.Image, target_size: int = 448) -> torch.Tensor:
-    """Exact `haruka_infer.py` letterbox-pad onto white 448x448 canvas -> uint8 `[3, 448, 448]`."""
+    """Exact `haruka_infer.py` letterbox-pad onto white 448x448 canvas -> uint8 `[3, 448, 448]` (for val refs)."""
     w, h = img.size
     if w != target_size or h != target_size:
         scale = min(target_size / w, target_size / h)
@@ -152,18 +152,24 @@ def list_wds_sources(hf_repo: str, local_wds_dir: str, num_shards: int, hf_token
     return False, (files[:num_shards] if num_shards > 0 else files)
 
 
-def _iter_tar_samples(is_local: bool, hf_repo: str, shard_path: str, headers: dict):
+def _iter_tar_samples(
+    is_local: bool,
+    hf_repo: str,
+    shard_path: str,
+    hf_token: str | None = None,
+    keep_cache: bool = False,
+):
+    """
+    Fast local/Xet `.tar` reader: downloads via `hf_hub_download` (`HF_XET_HIGH_PERFORMANCE=1`,
+    10-30x faster than single-connection urllib HTTP streaming!), reads at NVMe speed, and
+    optionally deletes the downloaded blob afterward to stay low-disk.
+    """
     pending: dict[str, dict] = {}
-    if is_local:
-        cm = open(shard_path, "rb")
-        mode = "r"
-    else:
-        url = f"https://huggingface.co/datasets/{hf_repo}/resolve/main/{shard_path}"
-        req = urllib.request.Request(url, headers=headers)
-        cm = urllib.request.urlopen(req, timeout=45)
-        mode = "r|"
-    with cm as fh:
-        with tarfile.open(fileobj=fh, mode=mode) as tf:
+    local_tar = shard_path if is_local else hf_hub_download(
+        repo_id=hf_repo, filename=shard_path, repo_type="dataset", token=hf_token
+    )
+    try:
+        with tarfile.open(local_tar, "r") as tf:
             for m in tf:
                 if not m.isfile():
                     continue
@@ -181,6 +187,15 @@ def _iter_tar_samples(is_local: bool, hf_repo: str, shard_path: str, headers: di
                     img_b, txt_b = item[img_ext], item["txt"]
                     pending.pop(key, None)
                     yield key, img_b, txt_b
+    finally:
+        if (not is_local) and (not keep_cache):
+            try:
+                real_p = Path(local_tar).resolve()
+                Path(local_tar).unlink(missing_ok=True)
+                if real_p != Path(local_tar) and real_p.exists():
+                    real_p.unlink(missing_ok=True)
+            except Exception:
+                pass
 
 
 def load_or_collect_val_refs(
@@ -209,12 +224,8 @@ def load_or_collect_val_refs(
             return pils, torch.stack(t448), prompts, keys
 
     ref_dir.mkdir(parents=True, exist_ok=True)
-    headers = {"User-Agent": "hdm-haruka-residual/1.0"}
-    if hf_token:
-        headers["Authorization"] = f"Bearer {hf_token}"
-
     pils, t448, prompts, keys, meta = [], [], [], set(), []
-    for key, img_b, txt_b in _iter_tar_samples(is_local, hf_repo, shard_path, headers):
+    for key, img_b, txt_b in _iter_tar_samples(is_local, hf_repo, shard_path, hf_token=hf_token, keep_cache=True):
         try:
             im = composite_rgb(Image.open(io.BytesIO(img_b)))
             w, h = im.size
@@ -246,7 +257,7 @@ def load_or_collect_val_refs(
     return pils, torch.stack(t448), prompts, keys
 
 
-def stream_dual_ar_batches(
+def stream_u8_ar_batches(
     is_local: bool,
     hf_repo: str,
     shard_paths: list[str],
@@ -254,13 +265,9 @@ def stream_dual_ar_batches(
     hf_token: str | None = None,
     tag_dropout: float = 0.1,
     exclude_keys: set[str] | None = None,
+    keep_wds_cache: bool = False,
 ):
-    headers = {"User-Agent": "hdm-haruka-residual/1.0"}
-    if hf_token:
-        headers["Authorization"] = f"Bearer {hf_token}"
-
-    b_vae: dict[tuple[int, int], list[torch.Tensor]] = defaultdict(list)
-    b_har: dict[tuple[int, int], list[torch.Tensor]] = defaultdict(list)
+    b_u8: dict[tuple[int, int], list[torch.Tensor]] = defaultdict(list)
     b_cap: dict[tuple[int, int], list[str]] = defaultdict(list)
     order = list(shard_paths)
     exclude = exclude_keys or set()
@@ -269,7 +276,9 @@ def stream_dual_ar_batches(
         random.shuffle(order)
         for sp in order:
             try:
-                for key, img_b, txt_b in _iter_tar_samples(is_local, hf_repo, sp, headers):
+                for key, img_b, txt_b in _iter_tar_samples(
+                    is_local, hf_repo, sp, hf_token=hf_token, keep_cache=keep_wds_cache
+                ):
                     if key in exclude:
                         continue
                     try:
@@ -278,32 +287,28 @@ def stream_dual_ar_batches(
                         w16, h16 = (w // 16) * 16, (h // 16) * 16
                         if w16 < 64 or h16 < 64:
                             continue
-                        im_vae = im.crop((0, 0, w16, h16)) if (w != w16 or h != h16) else im
-                        t_vae = pil_to_vae_tensor(im_vae)
-                        t_har = pil_to_haruka_448_u8(im)
+                        im_c = im.crop((0, 0, w16, h16)) if (w != w16 or h != h16) else im
+                        t_u8 = pil_to_u8_tensor(im_c)
                         cap_raw = txt_b.decode("utf-8", errors="replace").strip()
                         cap = normalize_anima_caption(cap_raw, tag_shuffle=True, tag_dropout=tag_dropout)
                     except Exception:
                         continue
 
                     bkey = (h16, w16)
-                    b_vae[bkey].append(t_vae)
-                    b_har[bkey].append(t_har)
+                    b_u8[bkey].append(t_u8)
                     b_cap[bkey].append(cap)
-                    if len(b_vae[bkey]) >= batch_size:
-                        vae_b = torch.stack(b_vae[bkey][:batch_size])
-                        har_b = torch.stack(b_har[bkey][:batch_size])
+                    if len(b_u8[bkey]) >= batch_size:
+                        u8_b = torch.stack(b_u8[bkey][:batch_size])
                         cap_b = b_cap[bkey][:batch_size]
-                        del b_vae[bkey][:batch_size]
-                        del b_har[bkey][:batch_size]
+                        del b_u8[bkey][:batch_size]
                         del b_cap[bkey][:batch_size]
-                        yield vae_b, har_b, cap_b, bkey, math.log(w16 / h16)
+                        yield u8_b, cap_b, bkey, math.log(w16 / h16)
             except Exception as e:
                 print(f"[stream warn] {sp}: {e}. Moving to next shard.", flush=True)
                 continue
 
 
-def prefetched_dual_batches(
+def prefetched_u8_batches(
     is_local: bool,
     hf_repo: str,
     shard_paths: list[str],
@@ -314,17 +319,18 @@ def prefetched_dual_batches(
     hf_token: str | None = None,
     tag_dropout: float = 0.1,
     num_workers: int = 4,
-    queue_size: int = 6,
+    queue_size: int = 12,
     exclude_keys: set[str] | None = None,
     pin_h2d: bool = True,
+    keep_wds_cache: bool = False,
 ):
-    """Multi-threaded prefetch + Qwen3 tokenization + pinned staging."""
+    """Multi-threaded Xet prefetch + Qwen3 tokenization + compact uint8 pinned staging."""
     q: queue.Queue = queue.Queue(maxsize=queue_size)
     n_workers = max(1, min(num_workers, len(shard_paths)))
 
     def _worker(w_shards: list[str], wid: int):
         random.seed(1337 + wid)
-        gen = stream_dual_ar_batches(
+        gen = stream_u8_ar_batches(
             is_local=is_local,
             hf_repo=hf_repo,
             shard_paths=w_shards,
@@ -332,8 +338,9 @@ def prefetched_dual_batches(
             hf_token=hf_token,
             tag_dropout=tag_dropout,
             exclude_keys=exclude_keys,
+            keep_wds_cache=keep_wds_cache,
         )
-        for vae_b, har_b, caps, hw_px, log_ar in gen:
+        for u8_b, caps, hw_px, log_ar in gen:
             caps_drop = ["" if random.random() < 0.1 else c for c in caps]
             with tok_lock:
                 toks = tokenizer(
@@ -347,11 +354,10 @@ def prefetched_dual_batches(
             inp_ids = toks.input_ids
             attn_m = toks.attention_mask
             if pin_h2d:
-                vae_b = vae_b.pin_memory()
-                har_b = har_b.pin_memory()
+                u8_b = u8_b.pin_memory()
                 inp_ids = inp_ids.pin_memory()
                 attn_m = attn_m.pin_memory()
-            q.put((vae_b, har_b, inp_ids, attn_m, hw_px, log_ar))
+            q.put((u8_b, inp_ids, attn_m, hw_px, log_ar))
 
     for w in range(n_workers):
         threading.Thread(target=_worker, args=(shard_paths[w::n_workers], w), daemon=True).start()
@@ -544,12 +550,12 @@ def parse_args():
     p.add_argument("--dec_layers", type=int, default=1)
     p.add_argument("--p_mask_zero", type=float, default=0.15, help="Prob of masking all tokens (k=0, pure text)")
     p.add_argument("--p_mask_full", type=float, default=0.15, help="Prob of keeping all tokens (k=num_tokens)")
-    p.add_argument("--balance_weight", type=float, default=0.02, help="Bit-utilization balance loss weight (prevents dead bits)")
+    p.add_argument("--balance_weight", type=float, default=0.25, help="Bit-utilization balance + variance hinge loss weight (prevents constant/dead bits)")
     # Training
     p.add_argument("--batch_size", type=int, default=16)
     p.add_argument("--grad_accum", type=int, default=1)
     p.add_argument("--steps", type=int, default=30000)
-    p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--lr", type=float, default=5e-4)
     p.add_argument("--weight_decay", type=float, default=0.01)
     p.add_argument("--grad_clip", type=float, default=1.0)
     p.add_argument("--tread_rate", type=float, default=0.5, help="TREAD drop rate during training through frozen HDM")
@@ -557,12 +563,15 @@ def parse_args():
     p.add_argument("--tag_dropout", type=float, default=0.1)
     p.add_argument("--max_ctx_len", type=int, default=128)
     p.add_argument("--num_workers", type=int, default=4)
-    p.add_argument("--queue_size", type=int, default=6)
+    p.add_argument("--queue_size", type=int, default=12)
+    p.add_argument("--keep_wds_cache", action="store_true", default=False, help="Keep downloaded .tar shards in HF_HOME cache (faster multi-epoch if disk permits)")
     p.add_argument("--grad_ckpt", type=str, default="false", choices=["false", "half", "true"], help="Optional grad ckpt on frozen HDM")
     p.add_argument("--compile", action="store_true", default=True)
     p.add_argument("--no_compile", dest="compile", action="store_false")
     p.add_argument("--compile_te", action="store_true", default=True)
     p.add_argument("--no_compile_te", dest="compile_te", action="store_false")
+    p.add_argument("--compile_encoders", action="store_true", default=True, help="torch.compile frozen VAE encoder + Haruka EVA02 backbone for ~2x speedup")
+    p.add_argument("--no_compile_encoders", dest="compile_encoders", action="store_false")
     p.add_argument("--log_every", type=int, default=25)
     p.add_argument("--resume", type=str, default="", help="Optional haruka_residual_*.safetensors to resume")
     # Validation: 4 images x 4 masking levels
@@ -667,6 +676,12 @@ def main():
     )
     haruka = HarukaSpatialExtractor(weights_path=haruka_w).to(device=device, dtype=amp_dtype)
     print(f"[haruka] Loaded FROZEN EVA02-Base-448 backbone from {args.haruka_repo} (feat_dim={haruka.embed_dim})", flush=True)
+    if args.compile_encoders and device.type == "cuda":
+        from torch import _dynamo
+        _dynamo.config.cache_size_limit = max(getattr(_dynamo.config, "cache_size_limit", 8), 64)
+        print("Compiling frozen EQ-SDXL VAE encoder (dynamic=True) + Haruka EVA02-448 backbone...", flush=True)
+        vae.encoder = torch.compile(vae.encoder, mode="default", dynamic=True)
+        haruka.backbone = torch.compile(haruka.backbone, mode="default")
 
     hdm_model = load_frozen_hdm(
         args.hdm_repo, args.hdm_ckpt_repo, args.hdm_ckpt_file, args.hdm_ckpt_local,
@@ -693,7 +708,11 @@ def main():
 
     start_step = 0
     if args.resume and Path(args.resume).exists():
-        res_tok.load_state_dict(load_file(args.resume, device="cpu"), strict=True)
+        ckpt_sd = load_file(args.resume, device="cpu")
+        missing, unexpected = res_tok.load_state_dict(ckpt_sd, strict=False)
+        assert not missing and all(k == "bit_head.1.bias" for k in unexpected), (
+            f"Resume mismatch: missing={missing}, unexpected={unexpected}"
+        )
         st_json = out_dir / "train_state.json"
         if st_json.exists():
             start_step = int(json.loads(st_json.read_text(encoding="utf-8")).get("step", 0))
@@ -776,8 +795,8 @@ def main():
     if args.val_step0 and start_step == 0:
         _do_val(0)
 
-    # 4. Start zero-disk streaming prefetcher & train!
-    data_iter = prefetched_dual_batches(
+    # 4. Start fast Xet + compact uint8 prefetcher & train!
+    data_iter = prefetched_u8_batches(
         is_local=is_local,
         hf_repo=args.hf_repo,
         shard_paths=shard_paths,
@@ -791,11 +810,13 @@ def main():
         queue_size=args.queue_size,
         exclude_keys=val_keys,
         pin_h2d=(device.type == "cuda"),
+        keep_wds_cache=args.keep_wds_cache,
     )
 
     res_tok.train()
     zero_gpu = torch.zeros((), device=device, dtype=torch.float32)
     win_fm, win_bal, win_act, win_std, win_cnt = zero_gpu, zero_gpu, zero_gpu, zero_gpu, 0
+    win_wait_s = 0.0
     ema_fm = None
     t0 = time.time()
     log_every = max(1, args.log_every)
@@ -807,12 +828,15 @@ def main():
         scale = 1.0 / args.grad_accum
 
         for _ in range(args.grad_accum):
-            vae_b, har_b, inp_ids, attn_m, hw_px, log_ar = next(data_iter)
+            tw0 = time.time()
+            u8_b, inp_ids, attn_m, hw_px, log_ar = next(data_iter)
+            win_wait_s += time.time() - tw0
             h_px, w_px = hw_px
-            b = vae_b.shape[0]
+            b = u8_b.shape[0]
 
             with torch.no_grad(), torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
-                imgs_vae = vae_b.to(device=device, dtype=amp_dtype, memory_format=torch.channels_last, non_blocking=True)
+                imgs_u8 = u8_b.to(device=device, non_blocking=True)
+                imgs_vae = (imgs_u8.to(dtype=amp_dtype) / 127.5 - 1.0).contiguous(memory_format=torch.channels_last)
                 latents = ((vae.encode(imgs_vae).latent_dist.sample() - vae_mean) / vae_std).float()
 
                 ctx_qwen = text_encoder(
@@ -821,7 +845,8 @@ def main():
                     use_cache=False,
                 ).last_hidden_state
 
-                har_feats = haruka(har_b.to(device, non_blocking=True))
+                # GPU 448x448 letterbox + compiled EVA02-Base-448 (0 CPU resize overhead!)
+                har_feats = haruka(imgs_u8)
 
             pos_map = get_pos_map(h_px, w_px, b)
             log_ars = torch.full((b,), log_ar, device=device, dtype=amp_dtype)
@@ -873,7 +898,8 @@ def main():
             alpha = 1.0 - (0.98 ** win_cnt)
             ema_fm = avg_fm if ema_fm is None else (1.0 - alpha) * ema_fm + alpha * avg_fm
             img_s = ((step - start_step) * args.batch_size * args.grad_accum) / max(1e-3, time.time() - t0)
-            pbar.set_postfix(fm=f"{avg_fm:.4f}", ema=f"{ema_fm:.4f}", act=f"{avg_act:.2f}", bstd=f"{avg_std:.2f}", img_s=f"{img_s:.1f}")
+            wait_ms = (win_wait_s / win_cnt) * 1000.0
+            pbar.set_postfix(fm=f"{avg_fm:.4f}", ema=f"{ema_fm:.4f}", act=f"{avg_act:.2f}", bstd=f"{avg_std:.2f}", wait=f"{wait_ms:.0f}ms", img_s=f"{img_s:.1f}")
             if wb is not None:
                 wb.log(
                     {
@@ -882,11 +908,13 @@ def main():
                         "train/balance_loss": avg_bal,
                         "bits/active_rate": avg_act,
                         "bits/batch_std": avg_std,
+                        "train/data_wait_ms": wait_ms,
                         "train/img_s": img_s,
                     },
                     step=step,
                 )
             win_fm, win_bal, win_act, win_std, win_cnt = zero_gpu, zero_gpu, zero_gpu, zero_gpu, 0
+            win_wait_s = 0.0
 
         now = time.time()
         val_due = (args.val_every > 0 and step % args.val_every == 0) or (

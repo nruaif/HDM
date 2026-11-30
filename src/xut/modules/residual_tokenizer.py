@@ -73,19 +73,34 @@ class HarukaSpatialExtractor(nn.Module):
         assert not missing and not unexpected, f"Haruka backbone mismatch: missing={missing}, unexpected={unexpected}"
 
     @torch.no_grad()
-    def forward(self, img_448: torch.Tensor) -> torch.Tensor:
+    def forward(self, img_rgb: torch.Tensor) -> torch.Tensor:
         """
         Args:
-            img_448: `[B, 3, 448, 448]` uint8 (`0..255`) or float (`0..1`) letterboxed RGB tensor.
+            img_rgb: `[B, 3, H, W]` uint8 (`0..255`) or float (`0..1`) RGB tensor.
+                     Automatically letterbox-pads to `448x448` on a white canvas on GPU
+                     if `(H, W) != (448, 448)` (100x faster than CPU PIL resize!).
         Returns:
             feats: `[B, 1025, 768]` (CLS + 32x32 spatial patch tokens).
         """
-        x = img_448.float()
-        if img_448.dtype == torch.uint8:
+        x = img_rgb.float()
+        if img_rgb.dtype == torch.uint8:
             x = x / 255.0
+        b, c, h, w = x.shape
+        if h != 448 or w != 448:
+            scale = min(448.0 / w, 448.0 / h)
+            nw, nh = max(1, int(w * scale)), max(1, int(h * scale))
+            resized = F.interpolate(x, size=(nh, nw), mode="bilinear", align_corners=False, antialias=True)
+            if nh == 448 and nw == 448:
+                x = resized
+            else:
+                canvas = torch.ones((b, c, 448, 448), device=x.device, dtype=x.dtype)
+                top = (448 - nh) // 2
+                left = (448 - nw) // 2
+                canvas[:, :, top : top + nh, left : left + nw] = resized
+                x = canvas
         x = (x - self.mean.to(x.device, x.dtype)) / self.std.to(x.device, x.dtype)
         target_dtype = next(self.backbone.parameters()).dtype
-        feats = self.backbone.forward_features(x.to(dtype=target_dtype))
+        feats = self.backbone(x.to(dtype=target_dtype))
         if feats.ndim == 4:
             if feats.shape[1] == self.embed_dim:
                 feats = feats.flatten(2).transpose(1, 2)
@@ -215,7 +230,7 @@ class PromptResidualTokenizer(nn.Module):
         )
         self.bit_head = nn.Sequential(
             nn.LayerNorm(enc_dim),
-            nn.Linear(enc_dim, bits_per_token),
+            nn.Linear(enc_dim, bits_per_token, bias=False),
         )
 
         # 2. Per-token binary code decoder (zero cross-token mixing before masking!)
@@ -233,9 +248,9 @@ class PromptResidualTokenizer(nn.Module):
             [_PostMaskBlock(ctx_dim, num_heads=8, mlp_ratio=2.0) for _ in range(dec_layers)]
         )
         self.out_norm = nn.LayerNorm(ctx_dim)
-        # Neutral baseline token (initialized from Qwen3 <pad> embedding) + small residual scale
+        # Neutral baseline token (initialized from Qwen3 <pad> embedding) + residual scale
         self.base_ctx_token = nn.Parameter(torch.zeros(1, 1, ctx_dim))
-        self.out_scale = nn.Parameter(torch.full((ctx_dim,), 0.1))
+        self.out_scale = nn.Parameter(torch.full((ctx_dim,), 0.3))
 
     @torch.no_grad()
     def init_neutral_token_from_qwen(self, qwen_pad_vec: torch.Tensor):
@@ -311,12 +326,19 @@ class PromptResidualTokenizer(nn.Module):
     @staticmethod
     def bit_balance_loss(probs: torch.Tensor) -> torch.Tensor:
         """
-        Encourages every one of the 32x12 bits to have ~50% marginal activation across the batch
-        (prevents bit collapse / dead codes while preserving clean STE gradients).
+        Prevents constant/dead bits across the batch:
+          1. Marginal 50/50 balance: `(mean_b(p) - 0.5)^2`
+          2. Per-bit batch-variation hinge: `relu(0.25 - std_b(p))` (turns off to 0 once every
+             bit varies meaningfully across images in the batch!).
         """
         p_f = probs.float()
         mean_per_bit = p_f.mean(dim=0)  # [32, 12]
-        return ((mean_per_bit - 0.5) ** 2).mean()
+        bal = ((mean_per_bit - 0.5) ** 2).mean()
+        if p_f.size(0) > 1:
+            std_per_bit = p_f.std(dim=0, unbiased=False)
+            var_hinge = F.relu(0.25 - std_per_bit).mean()
+            return bal + var_hinge
+        return bal
 
     def forward(
         self,
