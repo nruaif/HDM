@@ -442,6 +442,8 @@ def run_masked_residual_validation(
     Generate 4 validation images across 4 left-to-right masking levels (e.g. k = 0, 4, 16, 32)
     from the exact same initial noise seed -> labeled 4x5 grid: `[GT | k0 | k1 | k2 | k3]`.
     """
+    haruka_was_train = haruka.training
+    haruka.eval()
     res_tok.eval()
     n_img = len(val_prompts)
     neg_prompts = [VAL_NEG_PROMPT] * n_img
@@ -525,6 +527,8 @@ def run_masked_residual_validation(
         flush=True,
     )
     res_tok.train()
+    if haruka_was_train:
+        haruka.train()
     return grid_jpg, bit_stats
 
 
@@ -542,6 +546,10 @@ def parse_args():
     p.add_argument("--hdm_ckpt_local", type=str, default="", help="Optional local .safetensors for frozen HDM backbone")
     p.add_argument("--haruka_repo", type=str, default="KaraKaraWitch/haruka-tagger")
     p.add_argument("--haruka_weights", type=str, default="", help="Optional local path to haruka-tagger.safetensors")
+    p.add_argument("--train_haruka", action="store_true", default=True, help="Unfreeze & jointly fine-tune Haruka EVA02-448 backbone (default True)")
+    p.add_argument("--freeze_haruka", dest="train_haruka", action="store_false", help="Freeze Haruka EVA02-448 backbone")
+    p.add_argument("--haruka_lr", type=float, default=5e-5, help="Learning rate for Haruka EVA02 backbone when --train_haruka is enabled (default 0.1x tokenizer lr)")
+    p.add_argument("--haruka_grad_ckpt", action="store_true", default=False, help="Enable gradient checkpointing inside Haruka EVA02 backbone")
     # Tokenizer architecture (32 tokens x 12 binary bits = 384 bits, 2^12 = 4096 codes/token)
     p.add_argument("--num_tokens", type=int, default=32, help="Number of ordered binary residual tokens")
     p.add_argument("--bits_per_token", type=int, default=12, help="Binary {0,1} channels per token (12 => 2^12=4096 codes/token)")
@@ -674,8 +682,21 @@ def main():
     haruka_w = args.haruka_weights if (args.haruka_weights and Path(args.haruka_weights).exists()) else hf_hub_download(
         args.haruka_repo, "haruka-tagger.safetensors", token=hf_token
     )
-    haruka = HarukaSpatialExtractor(weights_path=haruka_w).to(device=device, dtype=amp_dtype)
-    print(f"[haruka] Loaded FROZEN EVA02-Base-448 backbone from {args.haruka_repo} (feat_dim={haruka.embed_dim})", flush=True)
+    haruka = HarukaSpatialExtractor(
+        weights_path=haruka_w,
+        trainable=args.train_haruka,
+        grad_ckpt=args.haruka_grad_ckpt,
+    )
+    if args.train_haruka:
+        # Keep FP32 master weights for clean BF16 autocast + AdamW updates
+        haruka = haruka.to(device=device, dtype=torch.float32)
+    else:
+        haruka = haruka.to(device=device, dtype=amp_dtype)
+    print(
+        f"[haruka] Loaded {'TRAINABLE (FP32 master, lr=' + f'{args.haruka_lr:.1e})' if args.train_haruka else 'FROZEN'} "
+        f"EVA02-Base-448 backbone from {args.haruka_repo} (feat_dim={haruka.embed_dim})",
+        flush=True,
+    )
     if args.compile_encoders and device.type == "cuda":
         from torch import _dynamo
         _dynamo.config.cache_size_limit = max(getattr(_dynamo.config, "cache_size_limit", 8), 64)
@@ -694,7 +715,7 @@ def main():
         print("Compiling frozen XUDiT blocks (dynamic=True)...", flush=True)
         hdm_model.compile_blocks(mode="default", dynamic=True)
 
-    # 3. Build ONLY trainable module: PromptResidualTokenizer (32 x 12 bits)
+    # 3. Build trainable PromptResidualTokenizer (32 x 12 bits)
     res_tok = PromptResidualTokenizer(
         in_dim=haruka.embed_dim,
         ctx_dim=int(hdm_model.ctx_dim),
@@ -708,22 +729,58 @@ def main():
 
     start_step = 0
     if args.resume and Path(args.resume).exists():
-        ckpt_sd = load_file(args.resume, device="cpu")
-        missing, unexpected = res_tok.load_state_dict(ckpt_sd, strict=False)
-        assert not missing and all(k == "bit_head.1.bias" for k in unexpected), (
-            f"Resume mismatch: missing={missing}, unexpected={unexpected}"
-        )
+        ckpt_sd = clean_state_dict(load_file(args.resume, device="cpu"))
+        has_prefixed = any(k.startswith("res_tok.") for k in ckpt_sd)
+        if has_prefixed:
+            res_sd = {k[len("res_tok.") :]: v for k, v in ckpt_sd.items() if k.startswith("res_tok.")}
+            har_sd = {k[len("haruka.") :]: v for k, v in ckpt_sd.items() if k.startswith("haruka.")}
+            missing, unexpected = res_tok.load_state_dict(res_sd, strict=False)
+            assert not missing and all(k == "bit_head.1.bias" for k in unexpected), (
+                f"Resume res_tok mismatch: missing={missing}, unexpected={unexpected}"
+            )
+            if har_sd:
+                har_target = getattr(haruka.backbone, "_orig_mod", haruka.backbone)
+                bb_sd = {k[len("backbone.") :]: v for k, v in har_sd.items() if k.startswith("backbone.")}
+                if bb_sd:
+                    har_target.load_state_dict(bb_sd, strict=True)
+        else:
+            missing, unexpected = res_tok.load_state_dict(ckpt_sd, strict=False)
+            assert not missing and all(k == "bit_head.1.bias" for k in unexpected), (
+                f"Resume mismatch: missing={missing}, unexpected={unexpected}"
+            )
         st_json = out_dir / "train_state.json"
         if st_json.exists():
             start_step = int(json.loads(st_json.read_text(encoding="utf-8")).get("step", 0))
-        print(f"[resume] Loaded PromptResidualTokenizer from {args.resume} (start_step={start_step})", flush=True)
+        print(f"[resume] Loaded checkpoint from {args.resume} (start_step={start_step})", flush=True)
 
-    n_train = sum(p.numel() for p in res_tok.parameters() if p.requires_grad)
-    print(f"[trainable] PromptResidualTokenizer ONLY: {n_train / 1e6:.2f}M trainable params (HDM + Haruka + Qwen3 + VAE 100% FROZEN)", flush=True)
+    tok_decay = [p for p in res_tok.parameters() if p.requires_grad and p.ndim >= 2]
+    tok_nodecay = [p for p in res_tok.parameters() if p.requires_grad and p.ndim < 2]
+    param_groups = [
+        {"params": tok_decay, "lr": args.lr, "weight_decay": args.weight_decay},
+        {"params": tok_nodecay, "lr": args.lr, "weight_decay": 0.0},
+    ]
+    all_trainable_params = list(tok_decay) + list(tok_nodecay)
+    if args.train_haruka:
+        har_decay = [p for p in haruka.parameters() if p.requires_grad and p.ndim >= 2]
+        har_nodecay = [p for p in haruka.parameters() if p.requires_grad and p.ndim < 2]
+        param_groups.extend([
+            {"params": har_decay, "lr": args.haruka_lr, "weight_decay": args.weight_decay},
+            {"params": har_nodecay, "lr": args.haruka_lr, "weight_decay": 0.0},
+        ])
+        all_trainable_params.extend(har_decay)
+        all_trainable_params.extend(har_nodecay)
+
+    n_tok = sum(p.numel() for p in res_tok.parameters() if p.requires_grad)
+    n_har = sum(p.numel() for p in haruka.parameters() if p.requires_grad)
+    print(
+        f"[trainable] PromptResidualTokenizer={n_tok / 1e6:.2f}M (lr={args.lr:.1e}) | "
+        f"Haruka EVA02={n_har / 1e6:.2f}M (lr={args.haruka_lr:.1e}) | "
+        f"Total={(n_tok + n_har) / 1e6:.2f}M (HDM + Qwen3 + VAE 100% FROZEN)",
+        flush=True,
+    )
 
     optimizer = torch.optim.AdamW(
-        res_tok.parameters(), lr=args.lr, betas=(0.9, 0.98), weight_decay=args.weight_decay,
-        fused=(device.type == "cuda"),
+        param_groups, lr=args.lr, betas=(0.9, 0.98), fused=(device.type == "cuda"),
     )
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and amp_dtype == torch.float16))
 
@@ -762,7 +819,10 @@ def main():
 
     def _save_ckpt(tag: str, step_idx: int):
         nonlocal last_save_t
-        sd = {k: v.detach().cpu() for k, v in res_tok.state_dict().items()}
+        sd = {f"res_tok.{k}": v.detach().cpu() for k, v in clean_state_dict(res_tok.state_dict()).items()}
+        if args.train_haruka:
+            for k, v in clean_state_dict(haruka.state_dict()).items():
+                sd[f"haruka.{k}"] = v.detach().cpu()
         latest_p = out_dir / "haruka_residual_latest.safetensors"
         tmp_p = out_dir / "haruka_residual_latest.safetensors.tmp"
         save_file(sd, str(tmp_p))
@@ -782,6 +842,7 @@ def main():
                     "latest": latest_p.name,
                     "num_tokens": args.num_tokens,
                     "bits_per_token": args.bits_per_token,
+                    "train_haruka": args.train_haruka,
                     "val_mask_levels": mask_levels,
                 },
                 indent=2,
@@ -814,6 +875,8 @@ def main():
     )
 
     res_tok.train()
+    if args.train_haruka:
+        haruka.train()
     zero_gpu = torch.zeros((), device=device, dtype=torch.float32)
     win_fm, win_bal, win_act, win_std, win_cnt = zero_gpu, zero_gpu, zero_gpu, zero_gpu, 0
     win_wait_s = 0.0
@@ -845,9 +908,6 @@ def main():
                     use_cache=False,
                 ).last_hidden_state
 
-                # GPU 448x448 letterbox + compiled EVA02-Base-448 (0 CPU resize overhead!)
-                har_feats = haruka(imgs_u8)
-
             pos_map = get_pos_map(h_px, w_px, b)
             log_ars = torch.full((b,), log_ar, device=device, dtype=amp_dtype)
 
@@ -857,6 +917,8 @@ def main():
             target = noise - latents
 
             with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+                # GPU 448x448 letterbox + compiled EVA02-Base-448 (trainable when --train_haruka!)
+                har_feats = haruka(imgs_u8)
                 tok_out = res_tok(har_feats, p_zero=args.p_mask_zero, p_full=args.p_mask_full)
                 ctx_full = torch.cat([ctx_qwen, tok_out["res_ctx"].to(ctx_qwen.dtype)], dim=1)
                 pred = hdm_model(
@@ -880,7 +942,7 @@ def main():
             step_std = step_std + bits_d.std(dim=0).mean() * scale
 
         scaler.unscale_(optimizer)
-        torch.nn.utils.clip_grad_norm_(res_tok.parameters(), args.grad_clip)
+        torch.nn.utils.clip_grad_norm_(all_trainable_params, args.grad_clip)
         scaler.step(optimizer)
         scaler.update()
 

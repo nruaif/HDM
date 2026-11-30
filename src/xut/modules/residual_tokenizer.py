@@ -28,7 +28,7 @@ import torch.nn.functional as F
 
 
 class HarukaSpatialExtractor(nn.Module):
-    """Frozen `eva02_base_patch14_448` spatial feature extractor from `KaraKaraWitch/haruka-tagger`."""
+    """`eva02_base_patch14_448` spatial feature extractor from `KaraKaraWitch/haruka-tagger`."""
 
     IMAGENET_MEAN = (0.485, 0.456, 0.406)
     IMAGENET_STD = (0.229, 0.224, 0.225)
@@ -37,11 +37,14 @@ class HarukaSpatialExtractor(nn.Module):
         self,
         backbone_name: str = "eva02_base_patch14_448.mim_in22k_ft_in22k_in1k",
         weights_path: str | None = None,
+        trainable: bool = False,
+        grad_ckpt: bool = False,
     ):
         super().__init__()
         import timm
 
         self.backbone_name = backbone_name
+        self.trainable = bool(trainable)
         self.backbone = timm.create_model(
             backbone_name, pretrained=False, num_classes=0, global_pool=""
         )
@@ -56,8 +59,15 @@ class HarukaSpatialExtractor(nn.Module):
         if weights_path is not None:
             self.load_haruka_backbone(weights_path)
 
-        self.eval()
-        self.requires_grad_(False)
+        if grad_ckpt and hasattr(self.backbone, "set_grad_checkpointing"):
+            self.backbone.set_grad_checkpointing(True)
+
+        if self.trainable:
+            self.train()
+            self.requires_grad_(True)
+        else:
+            self.eval()
+            self.requires_grad_(False)
 
     def load_haruka_backbone(self, weights_path: str):
         """Load only `backbone.*` weights from `haruka-tagger.safetensors` (skips 98.8k tag head)."""
@@ -72,7 +82,6 @@ class HarukaSpatialExtractor(nn.Module):
         missing, unexpected = self.backbone.load_state_dict(bb_sd, strict=True)
         assert not missing and not unexpected, f"Haruka backbone mismatch: missing={missing}, unexpected={unexpected}"
 
-    @torch.no_grad()
     def forward(self, img_rgb: torch.Tensor) -> torch.Tensor:
         """
         Args:
@@ -82,30 +91,33 @@ class HarukaSpatialExtractor(nn.Module):
         Returns:
             feats: `[B, 1025, 768]` (CLS + 32x32 spatial patch tokens).
         """
-        x = img_rgb.float()
-        if img_rgb.dtype == torch.uint8:
-            x = x / 255.0
-        b, c, h, w = x.shape
-        if h != 448 or w != 448:
-            scale = min(448.0 / w, 448.0 / h)
-            nw, nh = max(1, int(w * scale)), max(1, int(h * scale))
-            resized = F.interpolate(x, size=(nh, nw), mode="bilinear", align_corners=False, antialias=True)
-            if nh == 448 and nw == 448:
-                x = resized
-            else:
-                canvas = torch.ones((b, c, 448, 448), device=x.device, dtype=x.dtype)
-                top = (448 - nh) // 2
-                left = (448 - nw) // 2
-                canvas[:, :, top : top + nh, left : left + nw] = resized
-                x = canvas
-        x = (x - self.mean.to(x.device, x.dtype)) / self.std.to(x.device, x.dtype)
-        target_dtype = next(self.backbone.parameters()).dtype
-        feats = self.backbone(x.to(dtype=target_dtype))
-        if feats.ndim == 4:
-            if feats.shape[1] == self.embed_dim:
-                feats = feats.flatten(2).transpose(1, 2)
-            else:
-                feats = feats.flatten(1, 2)
+        with torch.no_grad():
+            x = img_rgb.float()
+            if img_rgb.dtype == torch.uint8:
+                x = x / 255.0
+            b, c, h, w = x.shape
+            if h != 448 or w != 448:
+                scale = min(448.0 / w, 448.0 / h)
+                nw, nh = max(1, int(w * scale)), max(1, int(h * scale))
+                resized = F.interpolate(x, size=(nh, nw), mode="bilinear", align_corners=False, antialias=True)
+                if nh == 448 and nw == 448:
+                    x = resized
+                else:
+                    canvas = torch.ones((b, c, 448, 448), device=x.device, dtype=x.dtype)
+                    top = (448 - nh) // 2
+                    left = (448 - nw) // 2
+                    canvas[:, :, top : top + nh, left : left + nw] = resized
+                    x = canvas
+            x = (x - self.mean.to(x.device, x.dtype)) / self.std.to(x.device, x.dtype)
+
+        with torch.set_grad_enabled(self.trainable and torch.is_grad_enabled()):
+            target_dtype = next(self.backbone.parameters()).dtype
+            feats = self.backbone(x.to(dtype=target_dtype))
+            if feats.ndim == 4:
+                if feats.shape[1] == self.embed_dim:
+                    feats = feats.flatten(2).transpose(1, 2)
+                else:
+                    feats = feats.flatten(1, 2)
         return feats
 
 
