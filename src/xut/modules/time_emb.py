@@ -32,3 +32,18 @@ class TimestepEmbedding(nn.Module):
                 [embedding, torch.zeros_like(embedding[:, :1])], dim=-1
             )
         return self.proj(embedding)
+
+
+class ZeroInitScalarEmbedding(nn.Module):
+    """Sinusoidal scalar embedding + zero-initialized linear projection (AdaLN-Zero)."""
+
+    def __init__(self, dim: int, max_period: float = 10000.0, time_factor: float = 1000.0):
+        super().__init__()
+        self.sin_emb = TimestepEmbedding(dim, max_period=max_period, time_factor=time_factor)
+        self.out_proj = nn.Linear(dim, dim)
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+    def forward(self, v: torch.Tensor) -> torch.Tensor:
+        return self.out_proj(self.sin_emb(v))
+
