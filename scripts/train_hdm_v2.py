@@ -36,6 +36,7 @@ import argparse
 import io
 import json
 import math
+import mmap
 import os
 import queue
 import random
@@ -74,56 +75,60 @@ from xut.xut import XUDiT
 
 VAL_PROMPTS = [
     (
-        "1girl, solo, silver hair, blue eyes, white sundress, sunflower field, "
-        "blue sky, clouds, wind, smile, looking at viewer, masterpiece, newest, general, safe"
+        "year 2024, newest, masterpiece, best quality, highres, safe, 1girl, solo, "
+        "silver hair, blue eyes, white sundress, sunflower field, blue sky, clouds, wind, smile, looking at viewer"
     ),
     (
-        "1girl, solo, witch hat, library, floating books, warm candlelight, "
-        "cozy atmosphere, detailed background, masterpiece, newest, general, safe"
+        "year 2024, newest, masterpiece, best quality, highres, safe, 1girl, solo, "
+        "witch hat, library, floating books, warm candlelight, cozy atmosphere, detailed background"
     ),
     (
-        "1girl, solo, school uniform, standing on train station platform, sunset, "
-        "golden hour, lens flare, anime scenery, masterpiece, newest, general, safe"
+        "year 2024, newest, masterpiece, best quality, highres, safe, 1girl, solo, "
+        "school uniform, standing on train station platform, sunset, golden hour, lens flare, anime scenery"
     ),
     (
-        "1boy, 1girl, sitting at a cafe table, coffee cups, rain outside window, "
-        "warm indoor lighting, slice of life, masterpiece, newest, general, safe"
+        "year 2024, newest, masterpiece, best quality, highres, safe, 1boy, 1girl, "
+        "sitting at a cafe table, coffee cups, rain outside window, warm indoor lighting, slice of life"
     ),
     (
-        "1girl, solo, long black hair, red eyes, kimono, cherry blossoms, shrine, "
-        "night sky, lanterns, masterpiece, newest, general, safe"
+        "year 2024, newest, masterpiece, best quality, highres, safe, 1girl, solo, "
+        "long black hair, red eyes, kimono, cherry blossoms, shrine, night sky, lanterns"
     ),
     (
-        "1girl, solo, blonde hair, twintails, knight armor, holding sword, castle courtyard, "
-        "dramatic lighting, clouds, masterpiece, newest, general, safe"
+        "year 2024, newest, masterpiece, best quality, highres, safe, 1girl, solo, "
+        "blonde hair, twintails, knight armor, holding sword, castle courtyard, dramatic lighting, clouds"
     ),
     (
-        "1girl, solo, blue hair, headphones, cyberpunk street, neon lights, rain, "
-        "reflections, night, masterpiece, newest, general, safe"
+        "year 2024, newest, masterpiece, best quality, highres, safe, 1girl, solo, "
+        "blue hair, headphones, cyberpunk street, neon lights, rain, reflections, night"
     ),
     (
-        "1girl, solo, brown hair, sweater, reading book, autumn park, falling leaves, "
-        "bench, warm afternoon sun, masterpiece, newest, general, safe"
+        "year 2024, newest, masterpiece, best quality, highres, safe, 1girl, solo, "
+        "brown hair, sweater, reading book, autumn park, falling leaves, bench, warm afternoon sun"
     ),
     (
-        "1girl, solo, pink hair, maid headdress, bakery, pastries, smile, "
-        "morning sunlight, detailed interior, masterpiece, newest, general, safe"
+        "year 2024, newest, masterpiece, best quality, highres, safe, 1girl, solo, "
+        "pink hair, maid headdress, bakery, pastries, smile, morning sunlight, detailed interior"
     ),
     (
-        "1girl, solo, green eyes, white hair, winter coat, scarf, snowy city street, "
-        "breath vapor, streetlights, masterpiece, newest, general, safe"
+        "year 2024, newest, masterpiece, best quality, highres, safe, 1girl, solo, "
+        "green eyes, white hair, winter coat, scarf, snowy city street, breath vapor, streetlights"
     ),
     (
-        "1girl, solo, ponytail, sportswear, running on beach, ocean waves, summer sky, "
-        "bright sunlight, dynamic pose, masterpiece, newest, general, safe"
+        "year 2024, newest, masterpiece, best quality, highres, safe, 1girl, solo, "
+        "ponytail, sportswear, running on beach, ocean waves, summer sky, bright sunlight, dynamic pose"
     ),
     (
-        "1girl, solo, purple hair, starry cloak, standing on cliff, giant moon, "
-        "milky way, fantasy landscape, wind, masterpiece, newest, general, safe"
+        "year 2024, newest, masterpiece, best quality, highres, safe, 1girl, solo, "
+        "purple hair, starry cloak, standing on cliff, giant moon, milky way, fantasy landscape, wind"
     ),
 ]
 VAL_NEG_PROMPT = "worst quality, low quality, bad anatomy, old, early, watermark, signature"
 SHARD_ID_RE = re.compile(r"data-(\d+)")
+COUNT_RE = re.compile(r"^([1-6]\+?(girl|boy|other)s?|multiple_(girls|boys|others)|no_humans)$")
+KAOMOJI_CHARS = set("^><=;:")
+ANIMA_RATING_MAP = {"g": "safe", "s": "sensitive", "q": "nsfw", "e": "explicit"}
+Image.MAX_IMAGE_PIXELS = 200_000_000
 
 
 # ---------------------------------------------------------------------------
@@ -173,16 +178,98 @@ def composite_rgb(img: Image.Image) -> Image.Image:
     return img.convert("RGB")
 
 
-def normalize_anima_caption(raw: str, tag_shuffle: bool = True, tag_dropout: float = 0.1) -> str:
-    """Convert Anima `@artist` tags to HDM's plain `artist` format + shuffle/drop general tags."""
+def _clean_tag_anima(tag: str) -> str:
+    t = tag.strip().lower()
+    return t if any(ch in t for ch in KAOMOJI_CHARS) else t.replace("_", " ")
+
+
+def format_danbooru_as_anima_prompt(
+    char_s: str,
+    copy_s: str,
+    art_s: str,
+    gen_s: str,
+    rating: str,
+    score: int,
+    year: int | None,
+    img_w: int = 0,
+    img_h: int = 0,
+    max_general_tags: int = 40,
+) -> str:
+    """
+    Format real `nyanko-devs/danbooru2026` metadata in the EXACT same tag format & section order
+    as `Shio-Koube/Anima-gen` (without `anima_generated`, and with real Danbooru quality tiers).
+    """
+    sections: list[str] = []
+    if year:
+        sections.append(f"year {year}")
+        if year >= 2024:
+            sections.append("newest")
+        elif year >= 2021:
+            sections.append("recent")
+        elif year >= 2017:
+            sections.append("mid")
+        elif year >= 2013:
+            sections.append("early")
+        else:
+            sections.append("old")
+
+    if score >= 50:
+        sections.extend(["masterpiece", "best quality"])
+    elif score >= 15:
+        sections.append("best quality")
+    elif score >= 5:
+        sections.append("good quality")
+    elif score <= -5:
+        sections.extend(["worst quality", "low quality"])
+
+    if img_w and img_h and (max(img_w, img_h) >= 1600 or (img_w * img_h) >= 1_000_000):
+        sections.append("highres")
+
+    rat_tag = ANIMA_RATING_MAP.get((rating or "").lower())
+    if rat_tag:
+        sections.append(rat_tag)
+
+    counts: list[str] = []
+    gens: list[str] = []
+    if gen_s:
+        for t in gen_s.split():
+            if not t:
+                continue
+            (counts if COUNT_RE.match(t) else gens).append(_clean_tag_anima(t))
+
+    sections.extend(counts)
+    if char_s:
+        sections.extend(_clean_tag_anima(t) for t in char_s.split() if t)
+    if copy_s:
+        sections.extend(_clean_tag_anima(t) for t in copy_s.split() if t)
+    if art_s:
+        sections.extend(_clean_tag_anima(t) for t in art_s.split() if t)
+    sections.extend(gens[:max_general_tags])
+    return ", ".join(sections)
+
+
+def normalize_anima_caption(
+    raw: str,
+    tag_shuffle: bool = True,
+    tag_dropout: float = 0.1,
+    required_tag: str | None = None,
+) -> str:
+    """
+    Shared caption normalizer for BOTH `Shio-Koube/Anima-gen` and `nyanko-devs/danbooru2026`:
+      - Strips leading `@` on artist tags (HDM convention).
+      - Injects `required_tag` (e.g. `anima_generated` for Anima-gen images), never dropped by
+        `tag_dropout` and shuffled into the tail so the model responds regardless of tag position.
+    """
     tags = [t.strip() for t in raw.split(",") if t.strip()]
     clean = [t[1:] if t.startswith("@") else t for t in tags]
+    if required_tag and required_tag not in clean:
+        clean.append(required_tag)
     if tag_shuffle and len(clean) > 2:
         head, tail = clean[:2], clean[2:]
         random.shuffle(tail)
         clean = head + tail
     if tag_dropout > 0.0 and len(clean) > 3:
-        kept = [t for t in clean if random.random() > tag_dropout]
+        kept = [t for t in clean if (t == required_tag) or (random.random() > tag_dropout)]
         if kept:
             clean = kept
     return ", ".join(clean)
@@ -354,12 +441,311 @@ def _cleanup_cached_tar(local_path: str):
         pass
 
 
+def list_danbooru_shards(
+    danbooru_repo: str,
+    start_shard: int = 0,
+    num_shards: int = 0,
+    hf_token: str | None = None,
+) -> list[str]:
+    """List `original/data-*.tar` shards in `nyanko-devs/danbooru2026`."""
+    api = HfApi(token=hf_token)
+    all_files = api.list_repo_files(repo_id=danbooru_repo, repo_type="dataset")
+    orig_tars = [f for f in all_files if f.startswith("original/") and f.endswith(".tar")]
+    if not orig_tars:
+        orig_tars = [f for f in all_files if f.endswith(".tar") and ("data-" in f or "shard" in f)]
+    chosen = filter_shard_range(orig_tars, start_shard, num_shards)
+    if not chosen and num_shards <= 0:
+        chosen = sorted(orig_tars)
+    assert chosen, f"No .tar shards found in {danbooru_repo}!"
+    return chosen
+
+
+class CompactDanbooruIndex:
+    """
+    Memory-mapped flat binary index mapping Danbooru `post_id -> Anima-formatted caption`.
+    Builds once from `metadata/posts-snapshot.parquet` (~45s), then opens in <0.01s via mmap
+    with <100 MB active RSS and O(log N) thread-safe lookups across all decode workers.
+    """
+
+    INDEX_VERSION = 1
+
+    def __init__(self, index_dir: Path):
+        self.index_dir = Path(index_dir)
+        self.ids = np.load(self.index_dir / "ids.npy", mmap_mode="r")
+        self.offsets = np.load(self.index_dir / "offsets.npy", mmap_mode="r")
+        self._blob_file = open(self.index_dir / "captions.bin", "rb")
+        self._blob = mmap.mmap(self._blob_file.fileno(), 0, access=mmap.ACCESS_READ)
+        self._n = int(self.ids.shape[0])
+
+    def __len__(self) -> int:
+        return self._n
+
+    def get(self, post_id: int) -> str | None:
+        if self._n == 0:
+            return None
+        idx = int(np.searchsorted(self.ids, post_id))
+        if idx < self._n and int(self.ids[idx]) == post_id:
+            s = int(self.offsets[idx])
+            e = int(self.offsets[idx + 1])
+            return self._blob[s:e].decode("utf-8")
+        return None
+
+    def close(self):
+        for attr in ("ids", "offsets"):
+            arr = getattr(self, attr, None)
+            mm = getattr(arr, "_mmap", None)
+            if mm is not None:
+                try:
+                    mm.close()
+                except Exception:
+                    pass
+        try:
+            self._blob.close()
+        except Exception:
+            pass
+        try:
+            self._blob_file.close()
+        except Exception:
+            pass
+
+    @classmethod
+    def build_from_pairs(
+        cls,
+        index_dir: Path,
+        pairs: list[tuple[int, str]],
+        meta_dict: dict | None = None,
+    ) -> "CompactDanbooruIndex":
+        index_dir = Path(index_dir)
+        index_dir.mkdir(parents=True, exist_ok=True)
+        pairs.sort(key=lambda kv: kv[0])
+        n = len(pairs)
+        ids_arr = np.empty(n, dtype=np.int64)
+        off_arr = np.empty(n + 1, dtype=np.uint64)
+        blob_tmp = index_dir / "captions.bin.tmp"
+        cur = 0
+        with open(blob_tmp, "wb") as bf:
+            for i, (pid, cap) in enumerate(pairs):
+                ids_arr[i] = pid
+                off_arr[i] = cur
+                b = cap.encode("utf-8")
+                bf.write(b)
+                cur += len(b)
+            off_arr[n] = cur
+
+        ids_tmp = index_dir / "ids.npy.tmp"
+        off_tmp = index_dir / "offsets.npy.tmp"
+        with open(ids_tmp, "wb") as f:
+            np.save(f, ids_arr)
+        with open(off_tmp, "wb") as f:
+            np.save(f, off_arr)
+        os.replace(blob_tmp, index_dir / "captions.bin")
+        os.replace(ids_tmp, index_dir / "ids.npy")
+        os.replace(off_tmp, index_dir / "offsets.npy")
+
+        meta = dict(meta_dict or {})
+        meta["version"] = cls.INDEX_VERSION
+        meta["count"] = n
+        meta_tmp = index_dir / "index_meta.json.tmp"
+        meta_tmp.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        os.replace(meta_tmp, index_dir / "index_meta.json")
+        return cls(index_dir)
+
+    @classmethod
+    def load_or_build(
+        cls,
+        index_dir: Path,
+        danbooru_repo: str = "nyanko-devs/danbooru2026",
+        meta_parquet: str = "",
+        rating_filter: str = "",
+        min_score: int = -999999,
+        min_year: int = 0,
+        hf_token: str | None = None,
+    ) -> "CompactDanbooruIndex":
+        index_dir = Path(index_dir)
+        expected_meta = {
+            "version": cls.INDEX_VERSION,
+            "repo": danbooru_repo,
+            "rating_filter": rating_filter,
+            "min_score": int(min_score),
+            "min_year": int(min_year),
+        }
+        meta_path = index_dir / "index_meta.json"
+        if (
+            meta_path.exists()
+            and (index_dir / "ids.npy").exists()
+            and (index_dir / "offsets.npy").exists()
+            and (index_dir / "captions.bin").exists()
+        ):
+            try:
+                saved = json.loads(meta_path.read_text(encoding="utf-8"))
+                if all(saved.get(k) == v for k, v in expected_meta.items()):
+                    idx = cls(index_dir)
+                    print(
+                        f"[danbooru] Loaded cached mmap index ({len(idx):,} posts) from {index_dir}",
+                        flush=True,
+                    )
+                    return idx
+            except Exception:
+                pass
+
+        import pyarrow.parquet as pq
+
+        if meta_parquet and Path(meta_parquet).is_file():
+            pq_path = meta_parquet
+        else:
+            print(f"[danbooru] Downloading metadata/posts-snapshot.parquet from {danbooru_repo}...", flush=True)
+            pq_path = hf_hub_download(
+                repo_id=danbooru_repo,
+                filename="metadata/posts-snapshot.parquet",
+                repo_type="dataset",
+                token=hf_token,
+            )
+
+        allowed_ratings = {r.strip().lower() for r in rating_filter.split(",") if r.strip()} if rating_filter else set()
+        pf = pq.ParquetFile(pq_path)
+        avail = set(pf.schema_arrow.names)
+        cols = [
+            c for c in (
+                "id", "created_at", "rating", "score", "image_width", "image_height",
+                "tag_string_artist", "tag_string_character", "tag_string_copyright", "tag_string_general",
+            )
+            if c in avail
+        ]
+
+        t0 = time.time()
+        index_dir.mkdir(parents=True, exist_ok=True)
+        # First pass: collect sorted-in-memory lightweight tuples? Avoid double RAM by sorting ids after streaming
+        # Directly pack into temporary unsorted blob + arrays, then sort by id cleanly!
+        raw_ids: list[np.ndarray] = []
+        raw_lens: list[np.ndarray] = []
+        unsorted_blob = index_dir / "captions_unsorted.bin.tmp"
+
+        with open(unsorted_blob, "wb") as bf:
+            for rg in tqdm(range(pf.num_row_groups), desc="Indexing Danbooru2026 (Anima format)"):
+                tbl = pf.read_row_group(rg, columns=cols)
+                ids = tbl["id"].to_pylist()
+                n_rg = len(ids)
+                ratings = tbl["rating"].to_pylist() if "rating" in avail else [""] * n_rg
+                scores = tbl["score"].to_pylist() if "score" in avail else [0] * n_rg
+                widths = tbl["image_width"].to_pylist() if "image_width" in avail else [0] * n_rg
+                heights = tbl["image_height"].to_pylist() if "image_height" in avail else [0] * n_rg
+                arts = tbl["tag_string_artist"].to_pylist() if "tag_string_artist" in avail else [""] * n_rg
+                chars = tbl["tag_string_character"].to_pylist() if "tag_string_character" in avail else [""] * n_rg
+                copys = tbl["tag_string_copyright"].to_pylist() if "tag_string_copyright" in avail else [""] * n_rg
+                gens = tbl["tag_string_general"].to_pylist() if "tag_string_general" in avail else [""] * n_rg
+                createds = tbl["created_at"].to_pylist() if "created_at" in avail else [None] * n_rg
+
+                rg_ids: list[int] = []
+                rg_lens: list[int] = []
+                chunks_b = bytearray()
+
+                for pid, rat, sc, iw, ih, art, ch, cp, gn, cr in zip(
+                    ids, ratings, scores, widths, heights, arts, chars, copys, gens, createds
+                ):
+                    rat_l = (rat or "").lower()
+                    if allowed_ratings and rat_l not in allowed_ratings:
+                        continue
+                    sc_i = int(sc or 0)
+                    if min_score > -999999 and sc_i < min_score:
+                        continue
+                    yr = None
+                    if cr is not None:
+                        if hasattr(cr, "year"):
+                            yr = int(cr.year)
+                        else:
+                            try:
+                                yr = int(str(cr)[:4])
+                            except ValueError:
+                                yr = None
+                    if min_year > 0 and yr is not None and yr < min_year:
+                        continue
+                    if not (gn or ch or cp):
+                        continue
+                    cap = format_danbooru_as_anima_prompt(
+                        ch or "", cp or "", art or "", gn or "", rat_l, sc_i, yr,
+                        img_w=int(iw or 0), img_h=int(ih or 0),
+                    )
+                    if not cap:
+                        continue
+                    enc = cap.encode("utf-8")
+                    rg_ids.append(int(pid))
+                    rg_lens.append(len(enc))
+                    chunks_b.extend(enc)
+
+                if rg_ids:
+                    bf.write(chunks_b)
+                    raw_ids.append(np.asarray(rg_ids, dtype=np.int64))
+                    raw_lens.append(np.asarray(rg_lens, dtype=np.uint32))
+
+        if not raw_ids:
+            unsorted_blob.unlink(missing_ok=True)
+            raise RuntimeError(f"Danbooru2026 index matched 0 posts with filters {expected_meta}!")
+
+        ids_all = np.concatenate(raw_ids)
+        lens_all = np.concatenate(raw_lens)
+        del raw_ids, raw_lens
+
+        # Build sorted order; Danbooru parquet is almost already sorted by id -> check fast path!
+        if np.all(ids_all[:-1] <= ids_all[1:]):
+            off_arr = np.empty(len(ids_all) + 1, dtype=np.uint64)
+            off_arr[0] = 0
+            np.cumsum(lens_all, dtype=np.uint64, out=off_arr[1:])
+            blob_final = index_dir / "captions.bin"
+            os.replace(unsorted_blob, blob_final)
+        else:
+            src_off = np.empty(len(ids_all) + 1, dtype=np.uint64)
+            src_off[0] = 0
+            np.cumsum(lens_all, dtype=np.uint64, out=src_off[1:])
+            order = np.argsort(ids_all, kind="mergesort")
+            ids_all = ids_all[order]
+            sorted_lens = lens_all[order]
+            off_arr = np.empty(len(ids_all) + 1, dtype=np.uint64)
+            off_arr[0] = 0
+            np.cumsum(sorted_lens, dtype=np.uint64, out=off_arr[1:])
+
+            blob_tmp = index_dir / "captions.bin.tmp"
+            with open(unsorted_blob, "rb") as sf, open(blob_tmp, "wb") as df:
+                smm = mmap.mmap(sf.fileno(), 0, access=mmap.ACCESS_READ)
+                try:
+                    buf = bytearray()
+                    for idx_i in order.tolist():
+                        buf.extend(smm[int(src_off[idx_i]) : int(src_off[idx_i + 1])])
+                        if len(buf) >= 16 * 1024 * 1024:
+                            df.write(buf)
+                            buf.clear()
+                    if buf:
+                        df.write(buf)
+                finally:
+                    smm.close()
+            unsorted_blob.unlink(missing_ok=True)
+            os.replace(blob_tmp, index_dir / "captions.bin")
+
+        ids_tmp = index_dir / "ids.npy.tmp"
+        off_tmp = index_dir / "offsets.npy.tmp"
+        with open(ids_tmp, "wb") as f:
+            np.save(f, ids_all)
+        with open(off_tmp, "wb") as f:
+            np.save(f, off_arr)
+        os.replace(ids_tmp, index_dir / "ids.npy")
+        os.replace(off_tmp, index_dir / "offsets.npy")
+
+        expected_meta["count"] = int(len(ids_all))
+        meta_tmp = index_dir / "index_meta.json.tmp"
+        meta_tmp.write_text(json.dumps(expected_meta, indent=2), encoding="utf-8")
+        os.replace(meta_tmp, meta_path)
+        print(
+            f"[danbooru] Built mmap index: {len(ids_all):,} posts in {time.time() - t0:.1f}s -> {index_dir}",
+            flush=True,
+        )
+        return cls(index_dir)
+
+
 class StreamingShiftedCropLoader:
     """
-    Zero-disk Xet-accelerated WebDataset streamer with:
+    Zero-disk Xet-accelerated WebDataset streamer (paired img + txt, e.g. `Shio-Koube/Anima-gen`) with:
       - Background pre-download of the next shard (`ThreadPoolExecutor(1)`) so shards never stall.
       - Parallel PIL decode + HDM Shifted Square Crop (`decode_workers` threads).
-      - Yields uniform `[B, 3, crop_size, crop_size]` uint8 batches + `pos_map` + `log_ar` + captions.
+      - Optional `required_tag` (e.g. `anima_generated`) injected on every sample.
     """
 
     def __init__(
@@ -370,6 +756,7 @@ class StreamingShiftedCropLoader:
         crop_size: int = 512,
         token_stride: int = 16,
         tag_dropout: float = 0.1,
+        required_tag: str | None = "anima_generated",
         hf_token: str | None = None,
         decode_workers: int = 4,
         keep_tar_cache: bool = False,
@@ -381,6 +768,7 @@ class StreamingShiftedCropLoader:
         self.crop_size = crop_size
         self.token_stride = token_stride
         self.tag_dropout = tag_dropout
+        self.required_tag = required_tag
         self.hf_token = hf_token
         self.decode_workers = max(1, int(decode_workers))
         self.keep_tar_cache = bool(keep_tar_cache)
@@ -394,59 +782,36 @@ class StreamingShiftedCropLoader:
                 im, crop_size=self.crop_size, token_stride=self.token_stride
             )
             raw_cap = txt_bytes.decode("utf-8", errors="replace").strip()
-            cap = normalize_anima_caption(raw_cap, tag_shuffle=True, tag_dropout=self.tag_dropout)
+            cap = normalize_anima_caption(
+                raw_cap,
+                tag_shuffle=True,
+                tag_dropout=self.tag_dropout,
+                required_tag=self.required_tag,
+            )
             return u8_crop, pos_map, log_ar, cap
         except Exception:
             return None
 
-    def iter_epoch_batches(self, batch_size: int, epoch_seed: int, max_prefetch: int = 12):
-        if self.refresh_fn is not None:
-            try:
-                latest_paths = self.refresh_fn()
-                if latest_paths and len(latest_paths) != len(self.shard_paths):
-                    print(f"[data] Refreshed shard list: {len(self.shard_paths)} -> {len(latest_paths)} shards.", flush=True)
-                    self.shard_paths = latest_paths
-            except Exception as e:
-                print(f"[data warn] Could not refresh shard list: {e}", flush=True)
+    def stream_samples(self, seed: int, stop_ev: threading.Event, infinite: bool = False):
+        """Yield individual `(u8_crop, pos_map, log_ar, caption)` tuples."""
+        cycle = 0
+        dl_pool = ThreadPoolExecutor(max_workers=1)
+        dec_pool = ThreadPoolExecutor(max_workers=self.decode_workers)
+        try:
+            while not stop_ev.is_set():
+                if self.refresh_fn is not None and cycle == 0:
+                    try:
+                        latest_paths = self.refresh_fn()
+                        if latest_paths and len(latest_paths) != len(self.shard_paths):
+                            print(f"[anima] Refreshed shard list: {len(self.shard_paths)} -> {len(latest_paths)} shards.", flush=True)
+                            self.shard_paths = latest_paths
+                    except Exception as e:
+                        print(f"[anima warn] Could not refresh shard list: {e}", flush=True)
 
-        q: queue.Queue = queue.Queue(maxsize=max_prefetch)
-        stop_ev = threading.Event()
-        sentinel = object()
+                rng = random.Random(seed + cycle * 7919)
+                order = list(self.shard_paths)
+                rng.shuffle(order)
 
-        def _producer():
-            rng = random.Random(epoch_seed)
-            order = list(self.shard_paths)
-            rng.shuffle(order)
-
-            buf_u8: list[torch.Tensor] = []
-            buf_pos: list[torch.Tensor] = []
-            buf_ar: list[float] = []
-            buf_cap: list[str] = []
-
-            def _emit_ready():
-                while len(buf_u8) >= batch_size:
-                    item = (
-                        torch.stack(buf_u8[:batch_size]),
-                        torch.stack(buf_pos[:batch_size]),
-                        torch.tensor(buf_ar[:batch_size], dtype=torch.float32),
-                        list(buf_cap[:batch_size]),
-                    )
-                    del buf_u8[:batch_size]
-                    del buf_pos[:batch_size]
-                    del buf_ar[:batch_size]
-                    del buf_cap[:batch_size]
-                    while not stop_ev.is_set():
-                        try:
-                            q.put(item, timeout=0.2)
-                            break
-                        except queue.Full:
-                            continue
-                    if stop_ev.is_set():
-                        return
-
-            dl_pool = ThreadPoolExecutor(max_workers=1)
-            dec_pool = ThreadPoolExecutor(max_workers=self.decode_workers)
-            try:
                 next_dl = None
                 if not self.is_local and order:
                     next_dl = dl_pool.submit(_download_tar_xet, self.hf_repo, order[0], self.hf_token)
@@ -459,7 +824,7 @@ class StreamingShiftedCropLoader:
                         try:
                             local_tar = next_dl.result()
                         except Exception as e:
-                            print(f"[stream warn] Failed downloading {sp}: {e}", flush=True)
+                            print(f"[anima warn] Failed downloading {sp}: {e}", flush=True)
                             if idx + 1 < len(order):
                                 next_dl = dl_pool.submit(_download_tar_xet, self.hf_repo, order[idx + 1], self.hf_token)
                             continue
@@ -468,7 +833,7 @@ class StreamingShiftedCropLoader:
 
                     pending_raw: dict[str, dict[str, bytes]] = {}
                     raw_chunk: list[tuple[bytes, bytes]] = []
-                    chunk_sz = max(64, batch_size * 4)
+                    chunk_sz = 64
 
                     try:
                         with tarfile.open(local_tar, "r") as tf:
@@ -495,37 +860,61 @@ class StreamingShiftedCropLoader:
                                     pending_raw.pop(key, None)
                                     if len(raw_chunk) >= chunk_sz:
                                         for res in dec_pool.map(self._decode_one, raw_chunk):
-                                            if res is None:
-                                                continue
-                                            u8, pm, lar, cp = res
-                                            buf_u8.append(u8)
-                                            buf_pos.append(pm)
-                                            buf_ar.append(lar)
-                                            buf_cap.append(cp)
+                                            if res is not None:
+                                                yield res
                                         raw_chunk.clear()
-                                        _emit_ready()
 
                         if raw_chunk and not stop_ev.is_set():
                             for res in dec_pool.map(self._decode_one, raw_chunk):
-                                if res is None:
-                                    continue
-                                u8, pm, lar, cp = res
-                                buf_u8.append(u8)
-                                buf_pos.append(pm)
-                                buf_ar.append(lar)
-                                buf_cap.append(cp)
+                                if res is not None:
+                                    yield res
                             raw_chunk.clear()
-                            _emit_ready()
                     except Exception as e:
-                        print(f"[stream warn] Error reading {sp}: {e}", flush=True)
+                        print(f"[anima warn] Error reading {sp}: {e}", flush=True)
                     finally:
                         if not self.is_local and not self.keep_tar_cache:
                             _cleanup_cached_tar(local_tar)
+
+                cycle += 1
+                if not infinite:
+                    break
+        finally:
+            dl_pool.shutdown(wait=False, cancel_futures=True)
+            dec_pool.shutdown(wait=False, cancel_futures=True)
+
+    def iter_epoch_batches(self, batch_size: int, epoch_seed: int, max_prefetch: int = 12):
+        q: queue.Queue = queue.Queue(maxsize=max_prefetch)
+        stop_ev = threading.Event()
+        sentinel = object()
+
+        def _producer():
+            buf_u8, buf_pos, buf_ar, buf_cap = [], [], [], []
+            try:
+                for u8, pm, lar, cp in self.stream_samples(epoch_seed, stop_ev, infinite=False):
+                    buf_u8.append(u8)
+                    buf_pos.append(pm)
+                    buf_ar.append(lar)
+                    buf_cap.append(cp)
+                    if len(buf_u8) >= batch_size:
+                        item = (
+                            torch.stack(buf_u8[:batch_size]),
+                            torch.stack(buf_pos[:batch_size]),
+                            torch.tensor(buf_ar[:batch_size], dtype=torch.float32),
+                            list(buf_cap[:batch_size]),
+                        )
+                        del buf_u8[:batch_size]
+                        del buf_pos[:batch_size]
+                        del buf_ar[:batch_size]
+                        del buf_cap[:batch_size]
+                        while not stop_ev.is_set():
+                            try:
+                                q.put(item, timeout=0.2)
+                                break
+                            except queue.Full:
+                                continue
             except Exception as exc:
                 q.put(exc)
             finally:
-                dl_pool.shutdown(wait=False, cancel_futures=True)
-                dec_pool.shutdown(wait=False, cancel_futures=True)
                 while True:
                     try:
                         q.put(sentinel, timeout=0.2)
@@ -539,6 +928,315 @@ class StreamingShiftedCropLoader:
         try:
             while True:
                 item = q.get()
+                if item is sentinel:
+                    break
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+        finally:
+            stop_ev.set()
+
+
+class DanbooruShiftedCropLoader:
+    """
+    Zero-disk Xet-accelerated streamer for `nyanko-devs/danbooru2026` (`original/data-*.tar`),
+    joining raw image files by integer post ID with `CompactDanbooruIndex` (exact Anima tag format,
+    NO `anima_generated` tag!) and applying HDM Shifted Square Crop.
+    """
+
+    def __init__(
+        self,
+        danbooru_repo: str,
+        shard_paths: list[str],
+        index: CompactDanbooruIndex,
+        crop_size: int = 512,
+        token_stride: int = 16,
+        tag_dropout: float = 0.1,
+        min_side: int = 256,
+        max_ar: float = 3.0,
+        hf_token: str | None = None,
+        decode_workers: int = 4,
+        keep_tar_cache: bool = False,
+    ):
+        self.danbooru_repo = danbooru_repo
+        self.shard_paths = list(shard_paths)
+        self.index = index
+        self.crop_size = crop_size
+        self.token_stride = token_stride
+        self.tag_dropout = tag_dropout
+        self.min_side = int(min_side)
+        self.max_ar = float(max_ar)
+        self.hf_token = hf_token
+        self.decode_workers = max(1, int(decode_workers))
+        self.keep_tar_cache = bool(keep_tar_cache)
+
+    def _decode_one(self, pair: tuple[bytes, str]):
+        img_bytes, raw_cap = pair
+        try:
+            im = Image.open(io.BytesIO(img_bytes))
+            w, h = im.size
+            if min(w, h) < self.min_side:
+                return None
+            ar = float(w) / float(max(1, h))
+            if self.max_ar > 0 and (ar > self.max_ar or (1.0 / ar) > self.max_ar):
+                return None
+            u8_crop, pos_map, log_ar = shifted_square_crop_pil(
+                im, crop_size=self.crop_size, token_stride=self.token_stride
+            )
+            cap = normalize_anima_caption(
+                raw_cap,
+                tag_shuffle=True,
+                tag_dropout=self.tag_dropout,
+                required_tag=None,
+            )
+            return u8_crop, pos_map, log_ar, cap
+        except Exception:
+            return None
+
+    def stream_samples(self, seed: int, stop_ev: threading.Event, infinite: bool = True):
+        cycle = 0
+        dl_pool = ThreadPoolExecutor(max_workers=1)
+        dec_pool = ThreadPoolExecutor(max_workers=self.decode_workers)
+        try:
+            while not stop_ev.is_set():
+                rng = random.Random(seed + cycle * 104729)
+                order = list(self.shard_paths)
+                rng.shuffle(order)
+
+                next_dl = dl_pool.submit(_download_tar_xet, self.danbooru_repo, order[0], self.hf_token) if order else None
+                for idx, sp in enumerate(order):
+                    if stop_ev.is_set():
+                        break
+                    try:
+                        local_tar = next_dl.result()
+                    except Exception as e:
+                        print(f"[danbooru warn] Failed downloading {sp}: {e}", flush=True)
+                        if idx + 1 < len(order):
+                            next_dl = dl_pool.submit(_download_tar_xet, self.danbooru_repo, order[idx + 1], self.hf_token)
+                        continue
+                    if idx + 1 < len(order):
+                        next_dl = dl_pool.submit(_download_tar_xet, self.danbooru_repo, order[idx + 1], self.hf_token)
+
+                    raw_chunk: list[tuple[bytes, str]] = []
+                    chunk_sz = 64
+                    try:
+                        with tarfile.open(local_tar, "r") as tf:
+                            for m in tf:
+                                if stop_ev.is_set():
+                                    break
+                                if not m.isfile():
+                                    continue
+                                name = m.name.rsplit("/", 1)[-1]
+                                if "." not in name:
+                                    continue
+                                key, ext = name.rsplit(".", 1)
+                                if ext.lower() not in ("webp", "png", "jpg", "jpeg"):
+                                    continue
+                                try:
+                                    pid = int(key)
+                                except ValueError:
+                                    continue
+                                cap_raw = self.index.get(pid)
+                                if cap_raw is None:
+                                    continue
+                                fobj = tf.extractfile(m)
+                                if fobj is None:
+                                    continue
+                                raw_chunk.append((fobj.read(), cap_raw))
+                                if len(raw_chunk) >= chunk_sz:
+                                    for res in dec_pool.map(self._decode_one, raw_chunk):
+                                        if res is not None:
+                                            yield res
+                                    raw_chunk.clear()
+
+                        if raw_chunk and not stop_ev.is_set():
+                            for res in dec_pool.map(self._decode_one, raw_chunk):
+                                if res is not None:
+                                    yield res
+                            raw_chunk.clear()
+                    except Exception as e:
+                        print(f"[danbooru warn] Error reading {sp}: {e}", flush=True)
+                    finally:
+                        if not self.keep_tar_cache:
+                            _cleanup_cached_tar(local_tar)
+
+                cycle += 1
+                if not infinite:
+                    break
+        finally:
+            dl_pool.shutdown(wait=False, cancel_futures=True)
+            dec_pool.shutdown(wait=False, cancel_futures=True)
+
+    def iter_epoch_batches(self, batch_size: int, epoch_seed: int, max_prefetch: int = 12):
+        q: queue.Queue = queue.Queue(maxsize=max_prefetch)
+        stop_ev = threading.Event()
+        sentinel = object()
+
+        def _producer():
+            buf_u8, buf_pos, buf_ar, buf_cap = [], [], [], []
+            try:
+                for u8, pm, lar, cp in self.stream_samples(epoch_seed, stop_ev, infinite=False):
+                    buf_u8.append(u8)
+                    buf_pos.append(pm)
+                    buf_ar.append(lar)
+                    buf_cap.append(cp)
+                    if len(buf_u8) >= batch_size:
+                        item = (
+                            torch.stack(buf_u8[:batch_size]),
+                            torch.stack(buf_pos[:batch_size]),
+                            torch.tensor(buf_ar[:batch_size], dtype=torch.float32),
+                            list(buf_cap[:batch_size]),
+                        )
+                        del buf_u8[:batch_size]
+                        del buf_pos[:batch_size]
+                        del buf_ar[:batch_size]
+                        del buf_cap[:batch_size]
+                        while not stop_ev.is_set():
+                            try:
+                                q.put(item, timeout=0.2)
+                                break
+                            except queue.Full:
+                                continue
+            except Exception as exc:
+                q.put(exc)
+            finally:
+                while True:
+                    try:
+                        q.put(sentinel, timeout=0.2)
+                        break
+                    except queue.Full:
+                        if stop_ev.is_set():
+                            break
+
+        th = threading.Thread(target=_producer, daemon=True)
+        th.start()
+        try:
+            while True:
+                item = q.get()
+                if item is sentinel:
+                    break
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+        finally:
+            stop_ev.set()
+
+
+class DualStreamingShiftedCropLoader:
+    """
+    Streams concurrently from BOTH `Shio-Koube/Anima-gen` (`anima_generated`) AND
+    `nyanko-devs/danbooru2026` (real art, identical Anima tag format without `anima_generated`),
+    mixing both sources per sample inside every batch at `danbooru_ratio` (default 50/50)!
+    """
+
+    def __init__(
+        self,
+        anima_loader: StreamingShiftedCropLoader,
+        danbooru_loader: DanbooruShiftedCropLoader,
+        danbooru_ratio: float = 0.5,
+    ):
+        self.anima_loader = anima_loader
+        self.danbooru_loader = danbooru_loader
+        self.danbooru_ratio = max(0.0, min(1.0, float(danbooru_ratio)))
+
+    def iter_epoch_batches(self, batch_size: int, epoch_seed: int, max_prefetch: int = 12):
+        stop_ev = threading.Event()
+        anima_q: queue.Queue = queue.Queue(maxsize=max(64, batch_size * 4))
+        dan_q: queue.Queue = queue.Queue(maxsize=max(64, batch_size * 4))
+        out_q: queue.Queue = queue.Queue(maxsize=max_prefetch)
+        sentinel = object()
+
+        def _run_source(loader, q_dst: queue.Queue, seed: int, infinite: bool):
+            try:
+                for sample in loader.stream_samples(seed, stop_ev, infinite=infinite):
+                    while not stop_ev.is_set():
+                        try:
+                            q_dst.put(sample, timeout=0.2)
+                            break
+                        except queue.Full:
+                            continue
+                    if stop_ev.is_set():
+                        break
+            except Exception as exc:
+                q_dst.put(exc)
+            finally:
+                while True:
+                    try:
+                        q_dst.put(sentinel, timeout=0.2)
+                        break
+                    except queue.Full:
+                        if stop_ev.is_set():
+                            break
+
+        def _mixer():
+            rng = random.Random(epoch_seed + 31337)
+            buf_u8, buf_pos, buf_ar, buf_cap = [], [], [], []
+            try:
+                while not stop_ev.is_set():
+                    pick_dan = rng.random() < self.danbooru_ratio
+                    src_q = dan_q if pick_dan else anima_q
+                    item = src_q.get()
+                    if item is sentinel:
+                        if not pick_dan:
+                            # One full epoch of Anima-gen shards completed
+                            break
+                        # Danbooru stream ended unexpectedly -> fallback to Anima
+                        item = anima_q.get()
+                        if item is sentinel:
+                            break
+                    if isinstance(item, Exception):
+                        raise item
+                    u8, pm, lar, cp = item
+                    buf_u8.append(u8)
+                    buf_pos.append(pm)
+                    buf_ar.append(lar)
+                    buf_cap.append(cp)
+                    if len(buf_u8) >= batch_size:
+                        batch = (
+                            torch.stack(buf_u8[:batch_size]),
+                            torch.stack(buf_pos[:batch_size]),
+                            torch.tensor(buf_ar[:batch_size], dtype=torch.float32),
+                            list(buf_cap[:batch_size]),
+                        )
+                        del buf_u8[:batch_size]
+                        del buf_pos[:batch_size]
+                        del buf_ar[:batch_size]
+                        del buf_cap[:batch_size]
+                        while not stop_ev.is_set():
+                            try:
+                                out_q.put(batch, timeout=0.2)
+                                break
+                            except queue.Full:
+                                continue
+            except Exception as exc:
+                out_q.put(exc)
+            finally:
+                stop_ev.set()
+                while True:
+                    try:
+                        out_q.put(sentinel, timeout=0.2)
+                        break
+                    except queue.Full:
+                        break
+
+        th_a = threading.Thread(
+            target=_run_source,
+            args=(self.anima_loader, anima_q, epoch_seed, False),
+            daemon=True,
+        )
+        th_d = threading.Thread(
+            target=_run_source,
+            args=(self.danbooru_loader, dan_q, epoch_seed + 997, True),
+            daemon=True,
+        )
+        th_m = threading.Thread(target=_mixer, daemon=True)
+        th_a.start()
+        th_d.start()
+        th_m.start()
+
+        try:
+            while True:
+                item = out_q.get()
                 if item is sentinel:
                     break
                 if isinstance(item, Exception):
@@ -1035,14 +1733,26 @@ def parse_args():
     p = argparse.ArgumentParser(
         description="HDM v2 Trainer: Pure Rectified Flow + Shifted Square Crop on EQ-SDXL 4ch + MMDiT4 + 3-layer Qwen3"
     )
-    # Data & Shard Range (default: 80 shards 0120..0199 from Shio-Koube/Anima-gen)
-    p.add_argument("--hf_repo", type=str, default="Shio-Koube/Anima-gen", help="HF WDS dataset repo")
-    p.add_argument("--local_wds_dir", type=str, default="", help="Optional local directory of data-*.tar shards")
+    # Data & Dual-Stream Sources (`Shio-Koube/Anima-gen` + `nyanko-devs/danbooru2026`)
+    p.add_argument("--hf_repo", type=str, default="Shio-Koube/Anima-gen", help="Anima-gen WDS dataset repo (set '' for Danbooru2026 only)")
+    p.add_argument("--local_wds_dir", type=str, default="", help="Optional local directory of Anima data-*.tar shards")
     p.add_argument("--latents_repo", type=str, default="", help="Optional pre-encoded EQ-SDXL latent repo (skips VAE encode)")
     p.add_argument("--cache_dir", type=str, default="./cache/hdm_v2_latents", help="Local dir when using --latents_repo")
-    p.add_argument("--start_shard", type=int, default=120, help="Inclusive start shard ID (default 120)")
-    p.add_argument("--num_shards", type=int, default=80, help="Number of shards starting at --start_shard (default 80 -> 120..199)")
-    p.add_argument("--decode_workers", type=int, default=4, help="Parallel CPU PIL decode/crop threads")
+    p.add_argument("--start_shard", type=int, default=120, help="Inclusive start shard ID for Anima-gen (default 120)")
+    p.add_argument("--num_shards", type=int, default=80, help="Number of Anima-gen shards starting at --start_shard (default 80 -> 120..199)")
+    p.add_argument("--anima_tag", type=str, default="anima_generated", help="Tag added to all images from Anima-gen (set '' to disable)")
+    p.add_argument("--danbooru_repo", type=str, default="nyanko-devs/danbooru2026", help="Real Danbooru2026 HF dataset repo (set '' to disable dual stream)")
+    p.add_argument("--danbooru_ratio", type=float, default=0.5, help="Fraction of each batch sampled from Danbooru2026 (0.5 = 50/50 mix with Anima-gen)")
+    p.add_argument("--danbooru_start_shard", type=int, default=0, help="Inclusive start shard ID for Danbooru2026")
+    p.add_argument("--danbooru_num_shards", type=int, default=0, help="Number of Danbooru2026 shards (0 = all original/data-*.tar shards)")
+    p.add_argument("--danbooru_meta_parquet", type=str, default="", help="Optional local path to danbooru2026 posts-snapshot.parquet")
+    p.add_argument("--danbooru_index_dir", type=str, default="/tmp/danbooru2026_anima_index", help="Local dir for mmap Danbooru2026 caption index (keeps /data lean)")
+    p.add_argument("--danbooru_ratings", type=str, default="", help="Comma-separated allowed ratings e.g. 'g,s' ('' = all g,s,q,e matching Anima-gen)")
+    p.add_argument("--danbooru_min_score", type=int, default=-999999, help="Min Danbooru score (-999999 = no filter, matching Anima-gen)")
+    p.add_argument("--danbooru_min_year", type=int, default=0, help="Min Danbooru year (0 = all years)")
+    p.add_argument("--danbooru_min_side", type=int, default=256, help="Skip Danbooru images with min(W, H) < this")
+    p.add_argument("--danbooru_max_ar", type=float, default=3.0, help="Skip Danbooru images with extreme aspect ratio > this")
+    p.add_argument("--decode_workers", type=int, default=4, help="Parallel CPU PIL decode/crop threads per stream")
     p.add_argument("--keep_tar_cache", action="store_true", default=False, help="Keep downloaded .tar shards in HF cache (default: delete after reading)")
     p.add_argument("--max_ram_shards", type=int, default=20, help="Max pre-encoded latent shards kept in RAM (when --latents_repo is set)")
 
@@ -1171,7 +1881,9 @@ def main():
             print(f"Compiling EQ-SDXL-VAE encoder for static {args.crop_size}x{args.crop_size} square crops...", flush=True)
             vae.encoder = torch.compile(vae.encoder, mode="default")
 
-    # 2. Prepare Data Source (Shards 120..199 with Shifted Square Crop)
+    # 2. Prepare Data Source (Dual-Stream: Shio-Koube/Anima-gen + nyanko-devs/danbooru2026)
+    danbooru_index: CompactDanbooruIndex | None = None
+    anima_tag = args.anima_tag.strip() or None
     if use_preencoded:
         data_store = PreEncodedLatentShiftedCropStore(
             latents_repo=args.latents_repo,
@@ -1186,36 +1898,95 @@ def main():
         )
         print(f"[data] Pre-encoded latent Shifted Square Crop mode ({len(data_store.pairs)} shards).", flush=True)
     else:
-        is_local, shard_paths = list_wds_shard_range(
-            hf_repo=args.hf_repo,
-            local_wds_dir=args.local_wds_dir,
-            start_shard=args.start_shard,
-            num_shards=args.num_shards,
-            hf_token=hf_token,
-        )
-        first_sid = extract_shard_id(shard_paths[0])
-        last_sid = extract_shard_id(shard_paths[-1])
-        print(
-            f"[data] Streaming Shifted Square Crop from {'local' if is_local else args.hf_repo}: "
-            f"{len(shard_paths)} shards ({first_sid:04d}..{last_sid:04d})",
-            flush=True,
-        )
-        data_store = StreamingShiftedCropLoader(
-            is_local=is_local,
-            hf_repo=args.hf_repo,
-            shard_paths=shard_paths,
-            crop_size=args.crop_size,
-            token_stride=16,
-            tag_dropout=args.tag_dropout,
-            hf_token=hf_token,
-            decode_workers=args.decode_workers,
-            keep_tar_cache=args.keep_tar_cache,
-            refresh_fn=(
-                None
-                if is_local
-                else (lambda: list_wds_shard_range(args.hf_repo, "", args.start_shard, args.num_shards, hf_token)[1])
-            ),
-        )
+        use_anima = bool((args.hf_repo and args.hf_repo.strip()) or (args.local_wds_dir and Path(args.local_wds_dir).is_dir()))
+        use_danbooru = bool(args.danbooru_repo and args.danbooru_repo.strip() and args.danbooru_ratio > 0.0)
+        assert use_anima or use_danbooru, "At least one of --hf_repo / --local_wds_dir or --danbooru_repo must be enabled!"
+
+        anima_loader = None
+        if use_anima:
+            is_local, shard_paths = list_wds_shard_range(
+                hf_repo=args.hf_repo,
+                local_wds_dir=args.local_wds_dir,
+                start_shard=args.start_shard,
+                num_shards=args.num_shards,
+                hf_token=hf_token,
+            )
+            first_sid = extract_shard_id(shard_paths[0])
+            last_sid = extract_shard_id(shard_paths[-1])
+            print(
+                f"[anima] Streaming Shifted Square Crop from {'local' if is_local else args.hf_repo}: "
+                f"{len(shard_paths)} shards ({first_sid:04d}..{last_sid:04d}) | tag={anima_tag!r}",
+                flush=True,
+            )
+            anima_loader = StreamingShiftedCropLoader(
+                is_local=is_local,
+                hf_repo=args.hf_repo,
+                shard_paths=shard_paths,
+                crop_size=args.crop_size,
+                token_stride=16,
+                tag_dropout=args.tag_dropout,
+                required_tag=anima_tag,
+                hf_token=hf_token,
+                decode_workers=args.decode_workers,
+                keep_tar_cache=args.keep_tar_cache,
+                refresh_fn=(
+                    None
+                    if is_local
+                    else (lambda: list_wds_shard_range(args.hf_repo, "", args.start_shard, args.num_shards, hf_token)[1])
+                ),
+            )
+
+        danbooru_loader = None
+        if use_danbooru:
+            danbooru_index = CompactDanbooruIndex.load_or_build(
+                index_dir=Path(args.danbooru_index_dir),
+                danbooru_repo=args.danbooru_repo,
+                meta_parquet=args.danbooru_meta_parquet,
+                rating_filter=args.danbooru_ratings,
+                min_score=args.danbooru_min_score,
+                min_year=args.danbooru_min_year,
+                hf_token=hf_token,
+            )
+            dan_shards = list_danbooru_shards(
+                danbooru_repo=args.danbooru_repo,
+                start_shard=args.danbooru_start_shard,
+                num_shards=args.danbooru_num_shards,
+                hf_token=hf_token,
+            )
+            print(
+                f"[danbooru] Streaming Shifted Square Crop from {args.danbooru_repo}: "
+                f"{len(dan_shards)} shards | {len(danbooru_index):,} indexed posts (Anima tag format, no anima_generated)",
+                flush=True,
+            )
+            danbooru_loader = DanbooruShiftedCropLoader(
+                danbooru_repo=args.danbooru_repo,
+                shard_paths=dan_shards,
+                index=danbooru_index,
+                crop_size=args.crop_size,
+                token_stride=16,
+                tag_dropout=args.tag_dropout,
+                min_side=args.danbooru_min_side,
+                max_ar=args.danbooru_max_ar,
+                hf_token=hf_token,
+                decode_workers=args.decode_workers,
+                keep_tar_cache=args.keep_tar_cache,
+            )
+
+        if anima_loader is not None and danbooru_loader is not None:
+            data_store = DualStreamingShiftedCropLoader(
+                anima_loader=anima_loader,
+                danbooru_loader=danbooru_loader,
+                danbooru_ratio=args.danbooru_ratio,
+            )
+            print(
+                f"[data] Dual-stream active: {(1.0 - args.danbooru_ratio) * 100:.0f}% {args.hf_repo} (+{anima_tag}) "
+                f"+ {args.danbooru_ratio * 100:.0f}% {args.danbooru_repo} (mixed per sample in every batch!)",
+                flush=True,
+            )
+        elif anima_loader is not None:
+            data_store = anima_loader
+        else:
+            data_store = danbooru_loader
 
     # 3. Load 3-Layer Qwen3-0.6B Text Encoder + Native 4ch HDM-340M + MMDiT4
     tokenizer = AutoTokenizer.from_pretrained(args.hdm_repo, subfolder="tokenizer")
@@ -1554,6 +2325,8 @@ def main():
             _do_val(global_step, f"Epoch {epoch} (Step {global_step})")
 
     _save_ckpt(f"final_step_{global_step:06d}", last_epoch, global_step)
+    if danbooru_index is not None:
+        danbooru_index.close()
     if wb is not None:
         wb.finish()
     print(f"Training complete! Final step={global_step}, outputs in {out_dir}", flush=True)

@@ -3,8 +3,9 @@ set -euo pipefail
 
 mkdir -p /data /data/hf_cache /data/outputs/hdm_v2
 
-# Pull latest repo changes
+# Pull latest repo changes and ensure pyarrow is installed (for Danbooru2026 parquet index)
 git -C /data/HDM pull origin main || true
+python3 -c "import pyarrow" 2>/dev/null || pip install -q pyarrow
 
 # v2 dataset generation block (80 disjoint shards: 0120..0199) — uncomment on a gen pod
 #(
@@ -48,7 +49,8 @@ print(next_ep, st)
     echo "Auto-resuming HDM v2 from $OUT_DIR/hdm_v2_latest.safetensors (start_epoch=$START_EP, start_step=$START_STEP)"
 fi
 
-# Run EQ-SDXL 4ch Pure Rectified Flow + Shifted Square Crop v2 training on shards 120..199
+# Run EQ-SDXL 4ch Pure Rectified Flow + Shifted Square Crop v2 training
+# Dual-stream: 50% Shio-Koube/Anima-gen (shards 120..199, +anima_generated) + 50% nyanko-devs/danbooru2026
 (
     cd /data && \
     PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
@@ -58,6 +60,10 @@ fi
         --hf_repo Shio-Koube/Anima-gen \
         --start_shard 120 \
         --num_shards 80 \
+        --anima_tag anima_generated \
+        --danbooru_repo nyanko-devs/danbooru2026 \
+        --danbooru_ratio 0.5 \
+        --danbooru_index_dir /tmp/danbooru2026_anima_index \
         --init_ckpt_local /data/outputs/hdm_eqsdxl_arch_ablation/hdm_eqsdxl_step_274872.safetensors \
         --crop_size 512 \
         --mmdit_layers 4 \
@@ -76,7 +82,7 @@ fi
         --out_dir "$OUT_DIR" \
         --activation_memory_budget 1 \
         --wandb_project hdm-v2 \
-        --wandb_run_name eqsdxl-mmdit4-te3-crop-120_199 \
+        --wandb_run_name eqsdxl-mmdit4-te3-crop-dual-anima120_199-danbooru \
         ${RESUME_ARGS[@]+"${RESUME_ARGS[@]}"}
 ) >> /data/train_hdm_v2.log 2>&1 &
 echo "Started HDM v2 training job (PID $!) logging to /data/train_hdm_v2.log"
