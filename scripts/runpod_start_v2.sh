@@ -81,6 +81,8 @@ fi
         --val_every_minutes 60 \
         --save_every 1 \
         --save_every_minutes 60 \
+        --keep_last_n 3 \
+        --save_dtype bf16 \
         --out_dir "$OUT_DIR" \
         --activation_memory_budget 1 \
         --wandb_project hdm-ism-v2 \

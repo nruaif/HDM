@@ -978,6 +978,33 @@ def load_val_prompts(prompts_file: str) -> list[str]:
     return list(VAL_PROMPTS)
 
 
+def prune_old_checkpoints(out_dir: Path, keep_last_n: int, prefix: str = "hdm_ism_v2_") -> list[str]:
+    """Keep only the `keep_last_n` newest tagged checkpoints; never removes `*_latest.safetensors`."""
+    if keep_last_n <= 0:
+        return []
+    tagged = [
+        p for p in out_dir.glob(f"{prefix}*.safetensors")
+        if p.is_file() and not p.name.endswith("_latest.safetensors")
+    ]
+    if len(tagged) <= keep_last_n:
+        return []
+    tagged.sort(key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+    removed: list[str] = []
+    for old_p in tagged[keep_last_n:]:
+        try:
+            old_p.unlink(missing_ok=True)
+            removed.append(old_p.name)
+        except Exception:
+            pass
+    return removed
+
+
+def cast_state_dict_floating(sd: dict[str, torch.Tensor], dtype: torch.dtype | None) -> dict[str, torch.Tensor]:
+    if dtype is None:
+        return sd
+    return {k: (v.to(dtype=dtype) if v.is_floating_point() else v) for k, v in sd.items()}
+
+
 # ---------------------------------------------------------------------------
 # 5. CLI & Main Training Loop
 # ---------------------------------------------------------------------------
@@ -1069,6 +1096,8 @@ def parse_args():
     p.add_argument("--val_step0", action="store_true", default=False)
     p.add_argument("--save_every", type=int, default=1, help="Save checkpoint every N epochs")
     p.add_argument("--save_every_minutes", type=float, default=60.0)
+    p.add_argument("--keep_last_n", type=int, default=3, help="Keep only the N newest tagged checkpoints (0 = keep all; *_latest always kept)")
+    p.add_argument("--save_dtype", type=str, default="bf16", choices=["bf16", "fp16", "fp32"], help="Dtype for tagged archival checkpoints (latest resume ckpts stay FP32)")
     p.add_argument("--log_every", type=int, default=25)
     p.add_argument("--out_dir", type=str, default="./outputs/hdm_ism_v2")
     p.add_argument("--wandb_project", type=str, default="")
@@ -1394,6 +1423,9 @@ def main():
             wb.log(payload, step=step_idx)
         last_val_t = time.time()
 
+    save_dtype_map = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": None}
+    tagged_save_dtype = save_dtype_map[args.save_dtype]
+
     def _save_ckpt(tag: str, epoch_idx: int, step_idx: int):
         nonlocal last_save_t
         online_sd = clean_model_state_dict(model.state_dict())
@@ -1406,11 +1438,13 @@ def main():
             save_file(sd, str(tmp))
             os.replace(tmp, dst)
 
-        # Save primary inference checkpoint (`ema_infer`) + resume siblings (`online`, `ema_target`)
+        # Save FP32 *_latest files for lossless resume + compact tagged archival checkpoint
         _atomic_save(infer_sd, "hdm_ism_v2_ema_infer_latest.safetensors")
-        _atomic_save(infer_sd, f"hdm_ism_v2_{tag}.safetensors")
+        _atomic_save(cast_state_dict_floating(infer_sd, tagged_save_dtype), f"hdm_ism_v2_{tag}.safetensors")
         _atomic_save(online_sd, "hdm_ism_v2_online_latest.safetensors")
         _atomic_save(target_sd, "hdm_ism_v2_ema_target_latest.safetensors")
+
+        pruned = prune_old_checkpoints(out_dir, keep_last_n=args.keep_last_n, prefix="hdm_ism_v2_")
 
         state_tmp = out_dir / "train_state.json.tmp"
         state_tmp.write_text(
@@ -1437,8 +1471,10 @@ def main():
         )
         os.replace(state_tmp, out_dir / "train_state.json")
         last_save_t = time.time()
+        prune_msg = f" | pruned {len(pruned)} old: {pruned}" if pruned else ""
         print(
-            f"[ckpt] Saved hdm_ism_v2_{tag}.safetensors (ema_infer) + online/ema_target latest (epoch={epoch_idx}, step={step_idx})",
+            f"[ckpt] Saved hdm_ism_v2_{tag}.safetensors ({args.save_dtype} ema_infer) + latest resume trio "
+            f"(epoch={epoch_idx}, step={step_idx}, keep_last_n={args.keep_last_n}){prune_msg}",
             flush=True,
         )
 
