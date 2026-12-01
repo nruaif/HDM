@@ -1898,8 +1898,9 @@ def main():
         )
         print(f"[data] Pre-encoded latent Shifted Square Crop mode ({len(data_store.pairs)} shards).", flush=True)
     else:
-        use_anima = bool((args.hf_repo and args.hf_repo.strip()) or (args.local_wds_dir and Path(args.local_wds_dir).is_dir()))
         use_danbooru = bool(args.danbooru_repo and args.danbooru_repo.strip() and args.danbooru_ratio > 0.0)
+        has_anima_src = bool((args.hf_repo and args.hf_repo.strip()) or (args.local_wds_dir and Path(args.local_wds_dir).is_dir()))
+        use_anima = has_anima_src and not (use_danbooru and args.danbooru_ratio >= 1.0)
         assert use_anima or use_danbooru, "At least one of --hf_repo / --local_wds_dir or --danbooru_repo must be enabled!"
 
         anima_loader = None
