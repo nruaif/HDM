@@ -233,6 +233,10 @@ def solve_ot_noise_pairing(
 # 3. Twin EMA (Sec. 6): Fast Target EMA (0.95) + Slow Inference EMA (0.9999)
 # ---------------------------------------------------------------------------
 def _strip_orig_mod(name: str) -> str:
+    if name.startswith("model."):
+        name = name[len("model."):]
+    if name.startswith("xudit."):
+        name = name[len("xudit."):]
     return name.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
 
 

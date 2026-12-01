@@ -3,6 +3,10 @@ set -euo pipefail
 
 mkdir -p /data /data/hf_cache /data/outputs/hdm_ism_v2
 
+# Pull latest repo changes and ensure scipy is installed (for exact sOT linear_sum_assignment)
+git -C /data/HDM pull origin main || true
+python3 -c "import scipy" 2>/dev/null || pip install -q scipy
+
 # Optional: Run v2 dataset generation (80 shards: 0120..0199) in the background inside /data
 # Uncomment when running on a generation pod:
 #(
@@ -56,6 +60,8 @@ fi
         --hf_repo Shio-Koube/Anima-gen \
         --start_shard 120 \
         --num_shards 80 \
+        --init_ckpt_repo Shio-Koube/HDM-xut-340M-anima-poc \
+        --init_ckpt_file hdm_epoch_002.safetensors \
         --crop_size 512 \
         --mmdit_layers 4 \
         --mmdit_separate_attn \

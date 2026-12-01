@@ -671,7 +671,15 @@ class MultiLayerTextEncoder(nn.Module):
             output_hidden_states=True,
             use_cache=False,
         )
-        return torch.cat([out.hidden_states[idx] for idx in self.layers], dim=-1)
+        hs = out.hidden_states
+        chunks = []
+        for l_idx in self.layers:
+            if l_idx == self.num_layers:
+                chunks.append(out.last_hidden_state)
+            else:
+                h = hs[l_idx]
+                chunks.append(F.rms_norm(h, (h.size(-1),), eps=1e-6))
+        return torch.cat(chunks, dim=-1)
 
 
 def _adapt_ctx_proj_weight(
@@ -721,6 +729,10 @@ def load_hdm_eqsdxl_ism(
     device: torch.device,
     grad_ckpt: str | bool = False,
     resume_path: str = "",
+    init_ckpt_local: str = "",
+    init_ckpt_repo: str = "Shio-Koube/HDM-xut-340M-anima-poc",
+    init_ckpt_file: str = "hdm_epoch_002.safetensors",
+    hf_token: str | None = None,
     mmdit_layers: int = 4,
     mmdit_separate_attn: bool = True,
     te_layers: list[int] | None = None,
@@ -728,11 +740,17 @@ def load_hdm_eqsdxl_ism(
 ) -> XUDiT:
     """
     Load native 4ch p=2 HDM-xut-340M with:
-      - MMDiT first-N layers (`mmdit_layers=4`, cloned 1:1 from img stream)
-      - 3-layer Qwen3-0.6B (`te_layers=[10,19,28]`, zero-loss `ctx_proj` widening)
+      - MMDiT first-N layers (`mmdit_layers=4`, cloned 1:1 from img stream if not in ckpt)
+      - 3-layer Qwen3-0.6B (`te_layers=[10,19,28]`, zero-loss `ctx_proj` widening if 1-layer ckpt)
       - iSM AdaLN-Zero `d_emb` & `w_emb` (`ism_cond=True`, exact 0.0 Step-0 identity!)
+
+    Weight priority:
+      1. `resume_path` (continuing an existing iSM v2 run)
+      2. `init_ckpt_local` (local `.safetensors` from a prior 250k experiment)
+      3. `init_ckpt_repo` / `init_ckpt_file` (default: `Shio-Koube/HDM-xut-340M-anima-poc/hdm_epoch_002.safetensors`)
+      4. Base `hdm_repo` (`KBlueLeaf/HDM-xut-340M-anime/transformer/diffusion_pytorch_model.safetensors`)
     """
-    cfg_path = hf_hub_download(hdm_repo, "transformer/config.json")
+    cfg_path = hf_hub_download(hdm_repo, "transformer/config.json", token=hf_token)
     cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
     for k in list(cfg.keys()):
         if k.startswith("_"):
@@ -748,8 +766,20 @@ def load_hdm_eqsdxl_ism(
 
     model = XUDiT(**cfg)
 
-    src_path = resume_path if resume_path else hf_hub_download(hdm_repo, "transformer/diffusion_pytorch_model.safetensors")
-    src_label = resume_path if resume_path else hdm_repo
+    if resume_path:
+        src_path = resume_path
+        src_label = resume_path
+    elif init_ckpt_local:
+        if not Path(init_ckpt_local).is_file():
+            raise FileNotFoundError(f"--init_ckpt_local not found: {init_ckpt_local}")
+        src_path = init_ckpt_local
+        src_label = init_ckpt_local
+    elif init_ckpt_repo and init_ckpt_repo.strip():
+        src_path = hf_hub_download(repo_id=init_ckpt_repo, filename=init_ckpt_file, token=hf_token)
+        src_label = f"{init_ckpt_repo}/{init_ckpt_file}"
+    else:
+        src_path = hf_hub_download(hdm_repo, "transformer/diffusion_pytorch_model.safetensors", token=hf_token)
+        src_label = hdm_repo
     state_dict = clean_model_state_dict(load_file(src_path, device="cpu"))
     ctx_msg = _adapt_ctx_proj_weight(state_dict, model, te_layers, te_num_hidden_layers, base_ctx_dim)
 
@@ -973,7 +1003,10 @@ def parse_args():
     p.add_argument("--no_compile_vae", dest="compile_vae", action="store_false")
 
     # Backbone & Architecture (EQ-SDXL 4ch + MMDiT4 + 3-layer Qwen3)
-    p.add_argument("--hdm_repo", type=str, default="KBlueLeaf/HDM-xut-340M-anime")
+    p.add_argument("--hdm_repo", type=str, default="KBlueLeaf/HDM-xut-340M-anime", help="Base HF repo for VAE/tokenizer/Qwen3/config")
+    p.add_argument("--init_ckpt_repo", type=str, default="Shio-Koube/HDM-xut-340M-anima-poc", help="HF repo of 250k pretrained checkpoint (set '' for base --hdm_repo)")
+    p.add_argument("--init_ckpt_file", type=str, default="hdm_epoch_002.safetensors", help="Filename inside --init_ckpt_repo")
+    p.add_argument("--init_ckpt_local", type=str, default="", help="Optional local .safetensors checkpoint from prior 250k experiment (overrides --init_ckpt_repo)")
     p.add_argument("--te_layers", type=str, default="10,19,28", help="Comma-separated 1-indexed Qwen3 layers")
     p.add_argument("--mmdit_layers", type=int, default=4, help="First N layers converted to double-stream MMDiT")
     p.add_argument("--mmdit_separate_attn", action="store_true", default=True)
@@ -1184,12 +1217,16 @@ def main():
             attention_mask=null_tok.attention_mask.to(device),
         ).detach()
 
-    # 4. Load EQ-SDXL 4ch HDM-340M + MMDiT4 + 3-Layer TE + iSM AdaLN-Zero Conditioning
+    # 4. Load EQ-SDXL 4ch HDM-340M (init from 250k PoC ckpt) + MMDiT4 + 3-Layer TE + iSM AdaLN-Zero Conditioning
     model = load_hdm_eqsdxl_ism(
         args.hdm_repo,
         device=device,
         grad_ckpt=grad_ckpt,
         resume_path=args.resume,
+        init_ckpt_local=args.init_ckpt_local,
+        init_ckpt_repo=args.init_ckpt_repo,
+        init_ckpt_file=args.init_ckpt_file,
+        hf_token=hf_token,
         mmdit_layers=args.mmdit_layers,
         mmdit_separate_attn=args.mmdit_separate_attn,
         te_layers=te_layers,
