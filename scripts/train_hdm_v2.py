@@ -1,34 +1,35 @@
 """
-HDM v2 Trainer: Improved Shortcut Models (iSM, arXiv:2510.21250v1 / NeurIPS 2025)
-+ HDM Shifted Square Crop ("patch training", TechReport Sec. 3.5)
+HDM v2 Trainer: Pure Rectified Flow + HDM Shifted Square Crop ("patch training", TechReport Sec. 3.5)
 on Native EQ-SDXL 4ch (HDM-xut-340M, p=2) + MMDiT4 + 3-layer Qwen3-0.6B TE.
 
 Default dataset slice: 80 shards `data-0120.tar .. data-0199.tar` from `Shio-Koube/Anima-gen`
 (1.2M images at 15k/shard; zero-disk Xet streaming + GPU-compiled EQ-SDXL-VAE encoder, OR
 optional pre-encoded latent mode via `--latents_repo`).
 
-Why Shifted Square Crop + iSM pair cleanly:
-  - Every aspect ratio (9:16 .. 16:9) crops to a uniform `512x512` -> `[4, 64, 64]` latent
-    with token-aligned `make_cropped_pos(...)` + `log_ar = log(W/H)` conditioning.
-  - Uniform `[4, 64, 64]` power-of-2 latents unlock:
-      1. Exact 5-level dyadic 2D Haar DWT Wavelet Packet Loss (`64->32->16->8->4->2`).
-      2. Cross-AR global Scaling Optimal Transport (sOT, `K=32` -> `512` pooled samples).
-      3. Single static-shape `torch.compile` forward pass covering `L_velocity + L_guidance + L_consistency`.
-  - Twin EMA (`ema_target=0.95` for consistency/guidance targets, `ema_infer=0.9999` FP32 for eval/ckpts).
-  - Single-NFE-per-step Intrinsic Guidance validation at `1, 2, 4, 8` steps + multi-AR check.
+Highlights:
+  - HDM Shifted Square Crop (`512x512` random token-16-aligned square crop + `make_cropped_pos`
+    + `log_ar = log(W/H)`): uniform static shape for `torch.compile` on both VAE & XUDiT while
+    preserving full arbitrary aspect-ratio generalization at inference.
+  - Native EQ-SDXL 4ch (`p=2`) + first-4 separate-attention MMDiT layers + 3-layer Qwen3-0.6B
+    (`10,19,28`, RMSNorm on intermediate layers) + 4x4 stratified TREAD + CautiousAdamW muP LR.
+  - Clean OG unshifted Logit-Normal(0, 1) Rectified Flow MSE loss + 24-step Euler CFG validation
+    (both `512x512` prompt grid and multi-AR `512x768 / 768x512 / 512x512 / 672x512` grid).
+  - Async background shard pre-download, parallel PIL decode/crop, async tokenization + pinned H2D.
+  - Atomic checkpointing with `--keep_last_n 3` rotation + `--save_dtype bf16` tagged archives
+    (while keeping `hdm_v2_latest.safetensors` in FP32 for lossless resume).
 
 Usage:
-    python3 -u scripts/train_hdm_ism_v2.py \
+    python3 -u scripts/train_hdm_v2.py \
         --hf_repo Shio-Koube/Anima-gen \
         --start_shard 120 \
         --num_shards 80 \
+        --init_ckpt_local /data/outputs/hdm_eqsdxl_arch_ablation/hdm_eqsdxl_step_274872.safetensors \
         --crop_size 512 \
         --batch_size 16 \
-        --ot_scale 32 \
-        --wavelet_levels 5 \
-        --out_dir /data/outputs/hdm_ism_v2 \
-        --wandb_project hdm-ism-v2 \
-        --wandb_run_name eqsdxl-mmdit4-te3-ism-crop-120_199
+        --keep_last_n 3 \
+        --out_dir /data/outputs/hdm_v2 \
+        --wandb_project hdm-v2 \
+        --wandb_run_name eqsdxl-mmdit4-te3-crop-120_199
 """
 
 import argparse
@@ -67,14 +68,6 @@ from transformers import AutoTokenizer, Qwen3Model
 import xut.env
 xut.env.TORCH_COMPILE = False
 from xut.modules.axial_rope import make_axial_pos_no_cache, make_cropped_pos
-from xut.modules.ism import (
-    MultiLevelWaveletLoss,
-    TwinEMA,
-    clean_model_state_dict,
-    compute_ism_batch_step,
-    sample_ism_euler,
-    solve_ot_noise_pairing,
-)
 from xut.optim import CautiousAdamW
 from xut.xut import XUDiT
 
@@ -96,8 +89,40 @@ VAL_PROMPTS = [
         "1boy, 1girl, sitting at a cafe table, coffee cups, rain outside window, "
         "warm indoor lighting, slice of life, masterpiece, newest, general, safe"
     ),
+    (
+        "1girl, solo, long black hair, red eyes, kimono, cherry blossoms, shrine, "
+        "night sky, lanterns, masterpiece, newest, general, safe"
+    ),
+    (
+        "1girl, solo, blonde hair, twintails, knight armor, holding sword, castle courtyard, "
+        "dramatic lighting, clouds, masterpiece, newest, general, safe"
+    ),
+    (
+        "1girl, solo, blue hair, headphones, cyberpunk street, neon lights, rain, "
+        "reflections, night, masterpiece, newest, general, safe"
+    ),
+    (
+        "1girl, solo, brown hair, sweater, reading book, autumn park, falling leaves, "
+        "bench, warm afternoon sun, masterpiece, newest, general, safe"
+    ),
+    (
+        "1girl, solo, pink hair, maid headdress, bakery, pastries, smile, "
+        "morning sunlight, detailed interior, masterpiece, newest, general, safe"
+    ),
+    (
+        "1girl, solo, green eyes, white hair, winter coat, scarf, snowy city street, "
+        "breath vapor, streetlights, masterpiece, newest, general, safe"
+    ),
+    (
+        "1girl, solo, ponytail, sportswear, running on beach, ocean waves, summer sky, "
+        "bright sunlight, dynamic pose, masterpiece, newest, general, safe"
+    ),
+    (
+        "1girl, solo, purple hair, starry cloak, standing on cliff, giant moon, "
+        "milky way, fantasy landscape, wind, masterpiece, newest, general, safe"
+    ),
 ]
-
+VAL_NEG_PROMPT = "worst quality, low quality, bad anatomy, old, early, watermark, signature"
 SHARD_ID_RE = re.compile(r"data-(\d+)")
 
 
@@ -124,7 +149,7 @@ def encode_eq_sdxl_u8(
     with torch.amp.autocast(u8_imgs.device.type, dtype=amp_dtype, enabled=(u8_imgs.device.type == "cuda")):
         dist = vae.encode(x).latent_dist
         z = dist.sample() if sample_mode == "sample" else dist.mode()
-    return ((z.float() - mean.float()) / std.float())
+    return (z.float() - mean.float()) / std.float()
 
 
 @torch.no_grad()
@@ -200,7 +225,6 @@ def shifted_square_crop_pil(
     target_w = max(crop_size, (w // token_stride) * token_stride)
     target_h = max(crop_size, (h // token_stride) * token_stride)
     if target_w != w or target_h != h:
-        # Center-trim the sub-16px remainder cleanly
         x0 = (w - target_w) // 2
         y0 = (h - target_h) // 2
         img = img.crop((x0, y0, x0 + target_w, y0 + target_h))
@@ -375,13 +399,7 @@ class StreamingShiftedCropLoader:
         except Exception:
             return None
 
-    def iter_epoch_batches(
-        self,
-        batch_size: int,
-        epoch_seed: int,
-        max_prefetch: int = 16,
-    ):
-        """Async producer yielding `(u8_imgs [B,3,S,S], pos_maps [B,N,2], log_ars [B], captions)`."""
+    def iter_epoch_batches(self, batch_size: int, epoch_seed: int, max_prefetch: int = 12):
         if self.refresh_fn is not None:
             try:
                 latest_paths = self.refresh_fn()
@@ -602,9 +620,8 @@ class PreEncodedLatentShiftedCropStore:
 
         for chunk_start in range(0, len(order), self.max_ram_shards):
             chunk_pairs = order[chunk_start : chunk_start + self.max_ram_shards]
-            # Flatten references across buckets so mixed ARs shuffle globally!
             bucket_tensors: list[torch.Tensor] = []
-            index_entries: list[tuple[int, int, str]] = []  # (tensor_idx, row_idx, raw_caption)
+            index_entries: list[tuple[int, int, str]] = []
 
             for lp, mp in chunk_pairs:
                 sd = load_file(str(lp), device="cpu")
@@ -615,8 +632,7 @@ class PreEncodedLatentShiftedCropStore:
                         continue
                     t_idx = len(bucket_tensors)
                     bucket_tensors.append(sd[tkey])
-                    caps = bmeta["captions"]
-                    for row_i, cap in enumerate(caps):
+                    for row_i, cap in enumerate(bmeta["captions"]):
                         index_entries.append((t_idx, row_i, cap))
 
             rng.shuffle(index_entries)
@@ -642,8 +658,20 @@ class PreEncodedLatentShiftedCropStore:
 
 
 # ---------------------------------------------------------------------------
-# 3. 3-Layer Qwen3-0.6B Extractor & Native 4ch MMDiT4 + iSM XUDiT Loader
+# 3. 3-Layer Qwen3-0.6B Extractor & Native 4ch MMDiT4 XUDiT Loader
 # ---------------------------------------------------------------------------
+def clean_state_dict(sd: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    out: dict[str, torch.Tensor] = {}
+    for k, v in sd.items():
+        if k.startswith("model."):
+            k = k[len("model."):]
+        if k.startswith("xudit."):
+            k = k[len("xudit."):]
+        k = k.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
+        out[k] = v
+    return out
+
+
 def parse_te_layers(spec: str, num_hidden_layers: int) -> list[int]:
     layers = [int(x.strip()) for x in spec.split(",") if x.strip()]
     assert layers, "--te_layers must specify at least one 1-indexed layer (e.g. '10,19,28')"
@@ -653,7 +681,7 @@ def parse_te_layers(spec: str, num_hidden_layers: int) -> list[int]:
 
 
 class MultiLayerTextEncoder(nn.Module):
-    """Extracts & concatenates 1-indexed hidden states from Qwen3-0.6B -> `[B, L, hidden * len(layers)]`."""
+    """Extracts & concatenates 1-indexed Qwen3 hidden states (RMSNorm on intermediate layers)."""
 
     def __init__(self, base_model: Qwen3Model, layers: list[int]):
         super().__init__()
@@ -720,11 +748,7 @@ def _is_mmdit_txt_key(key: str) -> bool:
     )
 
 
-def _is_ism_cond_key(key: str) -> bool:
-    return key.startswith("d_emb.") or key.startswith("w_emb.")
-
-
-def load_hdm_eqsdxl_ism(
+def load_hdm_eqsdxl_v2(
     hdm_repo: str,
     device: torch.device,
     grad_ckpt: str | bool = False,
@@ -739,14 +763,11 @@ def load_hdm_eqsdxl_ism(
     te_num_hidden_layers: int = 28,
 ) -> XUDiT:
     """
-    Load native 4ch p=2 HDM-xut-340M with:
-      - MMDiT first-N layers (`mmdit_layers=4`, cloned 1:1 from img stream if not in ckpt)
-      - 3-layer Qwen3-0.6B (`te_layers=[10,19,28]`, zero-loss `ctx_proj` widening if 1-layer ckpt)
-      - iSM AdaLN-Zero `d_emb` & `w_emb` (`ism_cond=True`, exact 0.0 Step-0 identity!)
+    Load native 4ch p=2 HDM-xut-340M with MMDiT4 + 3-layer Qwen3 TE.
 
     Weight priority:
-      1. `resume_path` (continuing an existing iSM v2 run)
-      2. `init_ckpt_local` (local `.safetensors` from a prior 250k experiment)
+      1. `resume_path` (continuing an existing v2 run)
+      2. `init_ckpt_local` (e.g. `hdm_eqsdxl_step_274872.safetensors`, loads 1:1 `strict=True`!)
       3. `init_ckpt_repo` / `init_ckpt_file` (default: `Shio-Koube/HDM-xut-340M-anima-poc/hdm_epoch_002.safetensors`)
       4. Base `hdm_repo` (`KBlueLeaf/HDM-xut-340M-anime/transformer/diffusion_pytorch_model.safetensors`)
     """
@@ -762,7 +783,6 @@ def load_hdm_eqsdxl_ism(
     if mmdit_layers > 0:
         cfg["mmdit_layers"] = int(mmdit_layers)
         cfg["mmdit_separate_attn"] = bool(mmdit_separate_attn)
-    cfg["ism_cond"] = True
 
     model = XUDiT(**cfg)
 
@@ -780,39 +800,40 @@ def load_hdm_eqsdxl_ism(
     else:
         src_path = hf_hub_download(hdm_repo, "transformer/diffusion_pytorch_model.safetensors", token=hf_token)
         src_label = hdm_repo
-    state_dict = clean_model_state_dict(load_file(src_path, device="cpu"))
+
+    state_dict = clean_state_dict(load_file(src_path, device="cpu"))
     ctx_msg = _adapt_ctx_proj_weight(state_dict, model, te_layers, te_num_hidden_layers, base_ctx_dim)
 
+    # Drop unrelated optional keys cleanly if loading from another experiment
+    state_dict = {
+        k: v for k, v in state_dict.items()
+        if not k.startswith(("tag_ple.", "d_emb.", "w_emb."))
+    }
     has_mmdit_in_ckpt = any(_is_mmdit_txt_key(k) for k in state_dict)
-    has_ism_in_ckpt = any(_is_ism_cond_key(k) for k in state_dict)
-    # Strip unrelated optional keys (e.g. tag_ple) cleanly if resuming from another trainer
-    state_dict = {k: v for k, v in state_dict.items() if not k.startswith("tag_ple.")}
     if mmdit_layers == 0 and has_mmdit_in_ckpt:
         state_dict = {k: v for k, v in state_dict.items() if not _is_mmdit_txt_key(k)}
 
-    need_relaxed = (mmdit_layers > 0 and not has_mmdit_in_ckpt) or (not has_ism_in_ckpt)
-    if need_relaxed:
+    if mmdit_layers > 0 and not has_mmdit_in_ckpt:
         missing, unexpected = model.load_state_dict(state_dict, strict=False)
-        bad_missing = [k for k in missing if not (_is_mmdit_txt_key(k) or _is_ism_cond_key(k))]
+        bad_missing = [k for k in missing if not _is_mmdit_txt_key(k)]
         assert not bad_missing and not unexpected, (
             f"Checkpoint mismatch loading {src_label}: missing={bad_missing}, unexpected={unexpected}"
         )
-        n_cloned = model.clone_mmdit_txt_from_img() if (mmdit_layers > 0 and not has_mmdit_in_ckpt) else 0
-        print(f"Loaded EQ-SDXL HDM-340M from {src_label} (pretrained patch & backbone preserved!).", flush=True)
+        n_cloned = model.clone_mmdit_txt_from_img()
+        print(f"Loaded EQ-SDXL HDM-340M from {src_label} (all patch & backbone weights preserved!).", flush=True)
         if ctx_msg:
             print(f"  Multi-layer TE: {ctx_msg}", flush=True)
-        if n_cloned:
-            print(f"  Initialized {n_cloned} MMDiT block(s) (cloned 1:1 from img stream).", flush=True)
-        if not has_ism_in_ckpt:
-            print("  Initialized iSM AdaLN-Zero embeddings (d_emb, w_emb -> exact 0.0 Step-0 identity).", flush=True)
+        print(f"  Initialized {n_cloned} MMDiT block(s) (cloned 1:1 from img stream).", flush=True)
     else:
         model.load_state_dict(state_dict, strict=True)
-        print(f"Resumed iSM v2 EQ-SDXL HDM-340M from {src_label} (strict=True).", flush=True)
+        print(f"Loaded EQ-SDXL HDM-340M from {src_label} (strict=True, exact 1:1 match!).", flush=True)
+        if ctx_msg:
+            print(f"  Multi-layer TE: {ctx_msg}", flush=True)
 
     mm_mode = "separate-attn" if getattr(model, "mmdit_separate_attn", True) else "joint-attn"
     tot_p = sum(p.numel() for p in model.parameters())
     print(
-        f"[arch] EQ-SDXL (4ch, p=2) + iSM | Total: {tot_p / 1e6:.2f}M | "
+        f"[arch] EQ-SDXL (4ch, p=2) | Total: {tot_p / 1e6:.2f}M | "
         f"mmdit_layers={model.mmdit_layers} ({mm_mode}) | te_layers={te_layers} (ctx_dim={model.ctx_dim})",
         flush=True,
     )
@@ -847,11 +868,43 @@ def build_mup_optimizer(
 
 
 # ---------------------------------------------------------------------------
-# 4. Multi-NFE (1/2/4/8-step) & Multi-AR Validation using `ema_infer`
+# 4. OG Unshifted Euler CFG Validation (Square Grid + Multi-AR Crop Check)
 # ---------------------------------------------------------------------------
 @torch.no_grad()
-def run_ism_validation(
-    eval_model: nn.Module,
+def _euler_cfg_sample(
+    model: XUDiT,
+    z: torch.Tensor,
+    pos_emb: torch.Tensor,
+    neg_emb: torch.Tensor,
+    pos_map: torch.Tensor,
+    log_ar: torch.Tensor,
+    num_steps: int,
+    cfg_scale: float,
+    tread_gamma2: float,
+    amp_dtype: torch.dtype,
+) -> torch.Tensor:
+    device = z.device
+    b = z.shape[0]
+    x = z.float().clone()
+    dt = 1.0 / float(num_steps)
+    t_val = 1.0
+    for _ in range(num_steps):
+        t = torch.full((b,), t_val, device=device, dtype=amp_dtype)
+        with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+            cond = model(
+                x.to(amp_dtype), t, ctx=pos_emb, pos_map=pos_map, addon_info=log_ar, tread_rate=0.0
+            ).float()
+            uncond = model(
+                x.to(amp_dtype), t, ctx=neg_emb, pos_map=pos_map, addon_info=log_ar, tread_rate=tread_gamma2
+            ).float()
+        x = x - dt * (uncond + cfg_scale * (cond - uncond))
+        t_val -= dt
+    return x
+
+
+@torch.no_grad()
+def run_validation(
+    model: XUDiT,
     text_encoder: nn.Module,
     tokenizer,
     vae: AutoencoderKL,
@@ -863,72 +916,48 @@ def run_ism_validation(
     amp_dtype: torch.dtype,
     prompts: list[str],
     resolution: int = 512,
-    nfe_list: tuple[int, ...] = (1, 2, 4, 8),
-    val_w: float = 2.5,
-    base_steps: int = 128,
+    num_steps: int = 24,
+    cfg_scale: float = 3.5,
+    tread_gamma2: float = 0.5,
     seed: int = 42,
 ) -> tuple[Path, Path]:
     """
-    Generate two labeled validation grids from `ema_infer` with Intrinsic Guidance (`w = val_w`, 1 NFE/step):
-      1. Multi-NFE grid: `len(prompts)` rows x `[1-step | 2-step | 4-step | 8-step]` @ `512x512` (same seed!).
-      2. Multi-AR 4-step grid: `[512x768 | 768x512 | 512x512 | 672x512]` verifying Shifted Square Crop AR generalization.
+    OG unshifted uniform Euler validation:
+      1. `val_step_XXXXXX_grid.jpg`: `len(prompts)` samples @ `resolution x resolution` (4x3 grid).
+      2. `val_step_XXXXXX_ar_grid.jpg`: 4 aspect ratios (`512x768`, `768x512`, `512x512`, `672x512`)
+         confirming Shifted Square Crop uncropped arbitrary-AR generation.
     """
-    eval_model.eval()
-    prompts = prompts[:4]
-    tok = tokenizer(
-        prompts,
-        padding="longest",
-        pad_to_multiple_of=8,
-        truncation=True,
-        max_length=128,
-        return_tensors="pt",
-    )
+    model.eval()
+    neg_prompts = [VAL_NEG_PROMPT] * len(prompts)
+    pos_tok = tokenizer(prompts, padding="longest", pad_to_multiple_of=8, truncation=True, max_length=128, return_tensors="pt")
+    neg_tok = tokenizer(neg_prompts, padding="longest", pad_to_multiple_of=8, truncation=True, max_length=128, return_tensors="pt")
+
     with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
-        pos_emb = text_encoder(
-            input_ids=tok.input_ids.to(device),
-            attention_mask=tok.attention_mask.to(device),
-        )
+        pos_emb = text_encoder(input_ids=pos_tok.input_ids.to(device), attention_mask=pos_tok.attention_mask.to(device))
+        neg_emb = text_encoder(input_ids=neg_tok.input_ids.to(device), attention_mask=neg_tok.attention_mask.to(device))
 
     lat_s = resolution // 8
     gen = torch.Generator(device=device).manual_seed(seed)
-    z0_base = torch.randn((len(prompts), 4, lat_s, lat_s), generator=gen, device=device, dtype=torch.float32)
-    pos_sq = make_axial_pos_no_cache(lat_s // 2, lat_s // 2, device=device, dtype=amp_dtype)[None].expand(len(prompts), -1, -1)
+    z = torch.randn((len(prompts), 4, lat_s, lat_s), generator=gen, device=device, dtype=torch.float32)
     ar_sq = torch.zeros(len(prompts), device=device, dtype=amp_dtype)
+    pos_sq = make_axial_pos_no_cache(lat_s // 2, lat_s // 2, device=device, dtype=amp_dtype)[None].expand(len(prompts), -1, -1)
+
+    z_out = _euler_cfg_sample(model, z, pos_emb, neg_emb, pos_sq, ar_sq, num_steps, cfg_scale, tread_gamma2, amp_dtype)
 
     vae_was_cpu = next(vae.parameters()).device.type == "cpu"
     if vae_was_cpu:
         vae.to(device)
+    imgs = decode_eq_sdxl(vae, z_out, mean, std)
 
-    # 1) Multi-NFE Grid (rows = prompts, cols = nfe_list)
-    cols_imgs: list[list[Image.Image]] = []
-    for nfe in nfe_list:
-        z_out = sample_ism_euler(
-            eval_model,
-            z0_base,
-            pos_emb,
-            pos_sq,
-            ar_sq,
-            num_steps=nfe,
-            w=val_w,
-            base_steps=base_steps,
-            amp_dtype=amp_dtype,
-        )
-        cols_imgs.append(decode_eq_sdxl(vae, z_out, mean, std))
+    cols = 4 if len(imgs) >= 4 else len(imgs)
+    rows = math.ceil(len(imgs) / cols)
+    grid = Image.new("RGB", (resolution * cols, resolution * rows))
+    for idx, im in enumerate(imgs):
+        grid.paste(im, ((idx % cols) * resolution, (idx // cols) * resolution))
+    grid_jpg = out_dir / f"val_step_{step:06d}_grid.jpg"
+    grid.save(grid_jpg, "JPEG", quality=88, optimize=True)
 
-    header_h = 28
-    n_rows = len(prompts)
-    n_cols = len(nfe_list)
-    nfe_grid = Image.new("RGB", (resolution * n_cols, header_h + resolution * n_rows), (18, 18, 22))
-    draw = ImageDraw.Draw(nfe_grid)
-    for c_idx, nfe in enumerate(nfe_list):
-        draw.text((c_idx * resolution + 12, 7), f"{nfe}-step (NFE={nfe}, w={val_w:.2f})", fill=(240, 240, 245))
-        for r_idx in range(n_rows):
-            nfe_grid.paste(cols_imgs[c_idx][r_idx], (c_idx * resolution, header_h + r_idx * resolution))
-
-    nfe_path = out_dir / f"val_step_{step:06d}_nfe_grid.jpg"
-    nfe_grid.save(nfe_path, "JPEG", quality=90, optimize=True)
-
-    # 2) Multi-AR 4-step Check (verifies Shifted Square Crop uncropped arbitrary AR generation!)
+    # Multi-AR Shifted Square Crop check
     ar_specs = [(512, 768), (768, 512), (512, 512), (672, 512)]
     ar_imgs: list[tuple[str, Image.Image]] = []
     for idx, (aw, ah) in enumerate(ar_specs):
@@ -937,48 +966,42 @@ def run_ism_validation(
         z_ar = torch.randn((1, 4, ah // 8, aw // 8), generator=g_ar, device=device, dtype=torch.float32)
         pm_ar = make_axial_pos_no_cache(ah // 16, aw // 16, device=device, dtype=amp_dtype)[None]
         log_ar_t = torch.tensor([math.log(float(aw) / float(ah))], device=device, dtype=amp_dtype)
-        z_gen = sample_ism_euler(
-            eval_model,
-            z_ar,
-            pos_emb[p_idx : p_idx + 1],
-            pm_ar,
-            log_ar_t,
-            num_steps=4,
-            w=val_w,
-            base_steps=base_steps,
-            amp_dtype=amp_dtype,
+        z_gen = _euler_cfg_sample(
+            model, z_ar, pos_emb[p_idx : p_idx + 1], neg_emb[p_idx : p_idx + 1],
+            pm_ar, log_ar_t, num_steps, cfg_scale, tread_gamma2, amp_dtype,
         )
-        ar_imgs.append((f"{aw}x{ah} (4-step)", decode_eq_sdxl(vae, z_gen, mean, std)[0]))
+        ar_imgs.append((f"{aw}x{ah}", decode_eq_sdxl(vae, z_gen, mean, std)[0]))
 
     if vae_was_cpu:
         vae.to("cpu")
     torch.cuda.empty_cache()
 
+    header_h = 26
     cell_h = max(im.height for _, im in ar_imgs)
     total_w = sum(im.width for _, im in ar_imgs)
     ar_grid = Image.new("RGB", (total_w, header_h + cell_h), (18, 18, 22))
-    draw_ar = ImageDraw.Draw(ar_grid)
+    draw = ImageDraw.Draw(ar_grid)
     x_off = 0
     for label, im in ar_imgs:
-        draw_ar.text((x_off + 10, 7), label, fill=(240, 240, 245))
-        y_off = header_h + (cell_h - im.height) // 2
-        ar_grid.paste(im, (x_off, y_off))
+        draw.text((x_off + 10, 6), label, fill=(240, 240, 245))
+        ar_grid.paste(im, (x_off, header_h + (cell_h - im.height) // 2))
         x_off += im.width
+    ar_jpg = out_dir / f"val_step_{step:06d}_ar_grid.jpg"
+    ar_grid.save(ar_jpg, "JPEG", quality=88, optimize=True)
 
-    ar_path = out_dir / f"val_step_{step:06d}_ar_grid.jpg"
-    ar_grid.save(ar_path, "JPEG", quality=90, optimize=True)
-    print(f"[val] Saved iSM NFE grid -> {nfe_path.name} & Multi-AR 4-step grid -> {ar_path.name}", flush=True)
-    return nfe_path, ar_path
+    print(f"[val] Saved {len(imgs)} square samples -> {grid_jpg.name} & Multi-AR -> {ar_jpg.name}", flush=True)
+    model.train()
+    return grid_jpg, ar_jpg
 
 
-def load_val_prompts(prompts_file: str) -> list[str]:
+def load_val_prompts(prompts_file: str, num_prompts: int = 12) -> list[str]:
     if prompts_file and Path(prompts_file).exists():
         lines = [l.strip() for l in Path(prompts_file).read_text(encoding="utf-8").splitlines() if l.strip()]
-        return [re.sub(r"^\[\d+\]\s*", "", l) for l in lines]
-    return list(VAL_PROMPTS)
+        return [re.sub(r"^\[\d+\]\s*", "", l) for l in lines][:num_prompts]
+    return list(VAL_PROMPTS[:num_prompts])
 
 
-def prune_old_checkpoints(out_dir: Path, keep_last_n: int, prefix: str = "hdm_ism_v2_") -> list[str]:
+def prune_old_checkpoints(out_dir: Path, keep_last_n: int, prefix: str = "hdm_v2_") -> list[str]:
     """Keep only the `keep_last_n` newest tagged checkpoints; never removes `*_latest.safetensors`."""
     if keep_last_n <= 0:
         return []
@@ -1006,17 +1029,17 @@ def cast_state_dict_floating(sd: dict[str, torch.Tensor], dtype: torch.dtype | N
 
 
 # ---------------------------------------------------------------------------
-# 5. CLI & Main Training Loop
+# 5. CLI & Main Training Loop (Pure OG Unshifted Logit-Normal(0, 1) FM)
 # ---------------------------------------------------------------------------
 def parse_args():
     p = argparse.ArgumentParser(
-        description="HDM v2 Trainer: iSM (arXiv:2510.21250v1) + Shifted Square Crop on EQ-SDXL 4ch + MMDiT4 + 3-layer Qwen3"
+        description="HDM v2 Trainer: Pure Rectified Flow + Shifted Square Crop on EQ-SDXL 4ch + MMDiT4 + 3-layer Qwen3"
     )
     # Data & Shard Range (default: 80 shards 0120..0199 from Shio-Koube/Anima-gen)
     p.add_argument("--hf_repo", type=str, default="Shio-Koube/Anima-gen", help="HF WDS dataset repo")
     p.add_argument("--local_wds_dir", type=str, default="", help="Optional local directory of data-*.tar shards")
     p.add_argument("--latents_repo", type=str, default="", help="Optional pre-encoded EQ-SDXL latent repo (skips VAE encode)")
-    p.add_argument("--cache_dir", type=str, default="./cache/hdm_ism_v2_latents", help="Local dir when using --latents_repo")
+    p.add_argument("--cache_dir", type=str, default="./cache/hdm_v2_latents", help="Local dir when using --latents_repo")
     p.add_argument("--start_shard", type=int, default=120, help="Inclusive start shard ID (default 120)")
     p.add_argument("--num_shards", type=int, default=80, help="Number of shards starting at --start_shard (default 80 -> 120..199)")
     p.add_argument("--decode_workers", type=int, default=4, help="Parallel CPU PIL decode/crop threads")
@@ -1024,46 +1047,21 @@ def parse_args():
     p.add_argument("--max_ram_shards", type=int, default=20, help="Max pre-encoded latent shards kept in RAM (when --latents_repo is set)")
 
     # Shifted Square Crop ("Patch Training")
-    p.add_argument("--crop_size", type=int, default=512, help="Square crop pixel size (512 -> 64x64 EQ-SDXL latent, exact L=5 Haar)")
-    p.add_argument("--vae_batch_size", type=int, default=32, help="GPU chunk size for on-the-fly EQ-SDXL-VAE encoding")
+    p.add_argument("--crop_size", type=int, default=512, help="Square crop pixel size (512 -> 64x64 EQ-SDXL latent)")
     p.add_argument("--compile_vae", action="store_true", default=True)
     p.add_argument("--no_compile_vae", dest="compile_vae", action="store_false")
 
     # Backbone & Architecture (EQ-SDXL 4ch + MMDiT4 + 3-layer Qwen3)
     p.add_argument("--hdm_repo", type=str, default="KBlueLeaf/HDM-xut-340M-anime", help="Base HF repo for VAE/tokenizer/Qwen3/config")
-    p.add_argument("--init_ckpt_repo", type=str, default="Shio-Koube/HDM-xut-340M-anima-poc", help="HF repo of 250k pretrained checkpoint (set '' for base --hdm_repo)")
+    p.add_argument("--init_ckpt_repo", type=str, default="Shio-Koube/HDM-xut-340M-anima-poc", help="HF repo of pretrained checkpoint (set '' for base --hdm_repo)")
     p.add_argument("--init_ckpt_file", type=str, default="hdm_epoch_002.safetensors", help="Filename inside --init_ckpt_repo")
-    p.add_argument("--init_ckpt_local", type=str, default="", help="Optional local .safetensors checkpoint from prior 250k experiment (overrides --init_ckpt_repo)")
+    p.add_argument("--init_ckpt_local", type=str, default="", help="Optional local .safetensors checkpoint (overrides --init_ckpt_repo)")
     p.add_argument("--te_layers", type=str, default="10,19,28", help="Comma-separated 1-indexed Qwen3 layers")
     p.add_argument("--mmdit_layers", type=int, default=4, help="First N layers converted to double-stream MMDiT")
     p.add_argument("--mmdit_separate_attn", action="store_true", default=True)
     p.add_argument("--mmdit_joint_attn", dest="mmdit_separate_attn", action="store_false")
     p.add_argument("--tread_rate", type=float, default=0.5)
     p.add_argument("--tread_grid_size", type=int, default=4)
-
-    # iSM Framework Hyperparameters (Table 6 of arXiv:2510.21250v1)
-    p.add_argument("--base_steps", type=int, default=128, help="Base shortcut discretization N (power of 2, paper=128)")
-    p.add_argument("--w_max", type=float, default=3.5, help="Max Intrinsic Guidance scale w_max (paper=3.5)")
-    p.add_argument("--w_step", type=float, default=0.25, help="Discrete Intrinsic Guidance step (paper=0.25)")
-    p.add_argument("--t_interval", type=float, default=0.3, help="Interval guidance high-noise cutoff from noise (paper=0.3 -> active on HDM t <= 0.7)")
-    p.add_argument("--consistency_ratio", type=float, default=0.25, help="Fraction of batch for self-consistency (paper=0.25)")
-    p.add_argument("--guidance_ratio", type=float, default=0.25, help="Fraction of batch for intrinsic guidance (default=0.25)")
-    p.add_argument("--cond_drop_prob", type=float, default=0.10, help="Caption dropout prob on velocity slice (paper=0.10)")
-    p.add_argument("--t_sampling", type=str, default="uniform", choices=["uniform", "logit_normal"])
-    p.add_argument("--alpha", type=float, default=1.0, help="Weight for L_velocity")
-    p.add_argument("--beta", type=float, default=1.0, help="Weight for L_guidance")
-    p.add_argument("--gamma", type=float, default=1.0, help="Weight for L_consistency")
-    p.add_argument("--warmup_consistency_steps", type=int, default=500, help="Steps of FM+Guidance warmup before enabling L_consistency (0 on resume)")
-    p.add_argument("--wavelet_levels", type=int, default=5, help="Multi-Level 2D Haar DWT levels L (paper=5)")
-    p.add_argument("--wavelet_diff", type=str, default="pseudo_huber", choices=["pseudo_huber", "l1", "mse_hf", "mse"])
-    p.add_argument("--wavelet_huber_c", type=float, default=0.5, help="Scale-matched Pseudo-Huber c for wavelet loss")
-    p.add_argument("--wavelet_hf_weight", type=float, default=1.5, help="High-freq band weight when --wavelet_diff mse_hf")
-    p.add_argument("--ot_scale", type=int, default=32, help="Scaling OT pool factor K (paper=32; 0=random noise, 1=minibatch OT)")
-    p.add_argument("--ema_target_decay", type=float, default=0.95, help="Twin EMA fast target decay (paper=0.95)")
-    p.add_argument("--ema_infer_decay", type=float, default=0.9999, help="Twin EMA slow inference decay (paper=0.9999)")
-    p.add_argument("--ema_infer_cpu", action="store_true", default=False, help="Store slow ema_infer FP32 shadow weights in CPU RAM")
-    p.add_argument("--compile_ema_target", action="store_true", default=True)
-    p.add_argument("--no_compile_ema_target", dest="compile_ema_target", action="store_false")
 
     # Optimization & Runtime
     p.add_argument("--batch_size", type=int, default=16)
@@ -1077,6 +1075,7 @@ def parse_args():
     p.add_argument("--grad_clip", type=float, default=1.0)
     p.add_argument("--cautious_wd", action="store_true", default=True)
     p.add_argument("--no_cautious_wd", dest="cautious_wd", action="store_false")
+    p.add_argument("--cond_drop_prob", type=float, default=0.10, help="Caption dropout probability for CFG")
     p.add_argument("--tag_dropout", type=float, default=0.1)
     p.add_argument("--max_ctx_len", type=int, default=128)
     p.add_argument("--grad_ckpt", type=str, default="false", choices=["auto", "true", "half", "false"])
@@ -1087,19 +1086,22 @@ def parse_args():
     p.add_argument("--no_compile_te", dest="compile_te", action="store_false")
 
     # Resume, Validation, Saving & Logging
-    p.add_argument("--resume", type=str, default="", help="Path to online checkpoint (auto-loads sibling ema_target/ema_infer if present)")
+    p.add_argument("--resume", type=str, default="", help="Path to hdm_v2_latest.safetensors to resume")
     p.add_argument("--val_prompts_file", type=str, default="")
+    p.add_argument("--val_num_prompts", type=int, default=12)
     p.add_argument("--val_res", type=int, default=512)
-    p.add_argument("--val_w", type=float, default=2.5, help="Intrinsic Guidance scale w for validation grids")
+    p.add_argument("--val_steps", type=int, default=24)
+    p.add_argument("--val_cfg", type=float, default=3.5)
+    p.add_argument("--val_tread_gamma2", type=float, default=0.5)
     p.add_argument("--val_every", type=int, default=0, help="Validate every N steps (0 = time/epoch based)")
     p.add_argument("--val_every_minutes", type=float, default=60.0)
     p.add_argument("--val_step0", action="store_true", default=False)
     p.add_argument("--save_every", type=int, default=1, help="Save checkpoint every N epochs")
     p.add_argument("--save_every_minutes", type=float, default=60.0)
-    p.add_argument("--keep_last_n", type=int, default=3, help="Keep only the N newest tagged checkpoints (0 = keep all; *_latest always kept)")
-    p.add_argument("--save_dtype", type=str, default="bf16", choices=["bf16", "fp16", "fp32"], help="Dtype for tagged archival checkpoints (latest resume ckpts stay FP32)")
+    p.add_argument("--keep_last_n", type=int, default=3, help="Keep only the N newest tagged checkpoints (0 = keep all; latest always kept)")
+    p.add_argument("--save_dtype", type=str, default="bf16", choices=["bf16", "fp16", "fp32"], help="Dtype for tagged archival checkpoints (latest stays FP32)")
     p.add_argument("--log_every", type=int, default=25)
-    p.add_argument("--out_dir", type=str, default="./outputs/hdm_ism_v2")
+    p.add_argument("--out_dir", type=str, default="./outputs/hdm_v2")
     p.add_argument("--wandb_project", type=str, default="")
     p.add_argument("--wandb_run_name", type=str, default="")
     p.add_argument("--wandb_run_id", type=str, default="")
@@ -1128,7 +1130,7 @@ def main():
         vram_gb = 0.0
 
     if args.grad_ckpt == "auto":
-        grad_ckpt = False if vram_gb >= 24.0 else "half"
+        grad_ckpt = False if vram_gb >= 22.0 else "half"
     elif args.grad_ckpt == "true":
         grad_ckpt = True
     elif args.grad_ckpt == "half":
@@ -1144,7 +1146,7 @@ def main():
     print(
         f"Device: {torch.cuda.get_device_name(device) if device.type == 'cuda' else 'CPU'} ({vram_gb:.1f} GB) | "
         f"AMP={amp_dtype} | grad_ckpt={grad_ckpt} | ShiftedSquareCrop={args.crop_size}px | "
-        f"Shards={args.start_shard:04d}..{end_shard_incl:04d} ({args.num_shards})",
+        f"Shards={args.start_shard:04d}..{end_shard_incl:04d} ({args.num_shards}) | OG Rectified Flow FM",
         flush=True,
     )
 
@@ -1158,7 +1160,7 @@ def main():
         wb = wandb.init(**wb_kwargs)
         print(f"W&B run initialized: {wb.url}", flush=True)
 
-    # 1. Load native EQ-SDXL-VAE (kept on GPU for streaming mode, CPU for pre-encoded mode)
+    # 1. Load native EQ-SDXL-VAE (GPU in streaming mode, CPU in pre-encoded mode)
     use_preencoded = bool(args.latents_repo and args.latents_repo.strip())
     print(f"Loading native EQ-SDXL-VAE from {args.hdm_repo}/vae...", flush=True)
     vae = AutoencoderKL.from_pretrained(args.hdm_repo, subfolder="vae", torch_dtype=amp_dtype).eval().requires_grad_(False)
@@ -1166,7 +1168,7 @@ def main():
     if not use_preencoded:
         vae.to(device)
         if args.compile_vae and device.type == "cuda":
-            print("Compiling EQ-SDXL-VAE encoder for static 512x512 square crops...", flush=True)
+            print(f"Compiling EQ-SDXL-VAE encoder for static {args.crop_size}x{args.crop_size} square crops...", flush=True)
             vae.encoder = torch.compile(vae.encoder, mode="default")
 
     # 2. Prepare Data Source (Shards 120..199 with Shifted Square Crop)
@@ -1215,7 +1217,7 @@ def main():
             ),
         )
 
-    # 3. Load 3-Layer Qwen3-0.6B Text Encoder + Precompute Causal Null Context
+    # 3. Load 3-Layer Qwen3-0.6B Text Encoder + Native 4ch HDM-340M + MMDiT4
     tokenizer = AutoTokenizer.from_pretrained(args.hdm_repo, subfolder="tokenizer")
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -1232,22 +1234,7 @@ def main():
         print("Compiling Qwen3-0.6B multi-layer text encoder (dynamic=True)...", flush=True)
         text_encoder = torch.compile(text_encoder, mode="default", dynamic=True)
 
-    # Precompute causal null embedding `[1, max_ctx_len, ctx_dim]` once (any prefix [:L] matches exact padded "")
-    null_tok = tokenizer(
-        [""],
-        padding="max_length",
-        truncation=True,
-        max_length=args.max_ctx_len,
-        return_tensors="pt",
-    )
-    with torch.no_grad(), torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
-        ctx_null_full = text_encoder(
-            input_ids=null_tok.input_ids.to(device),
-            attention_mask=null_tok.attention_mask.to(device),
-        ).detach()
-
-    # 4. Load EQ-SDXL 4ch HDM-340M (init from 250k PoC ckpt) + MMDiT4 + 3-Layer TE + iSM AdaLN-Zero Conditioning
-    model = load_hdm_eqsdxl_ism(
+    model = load_hdm_eqsdxl_v2(
         args.hdm_repo,
         device=device,
         grad_ckpt=grad_ckpt,
@@ -1265,46 +1252,11 @@ def main():
         model.dropout_ratio = args.tread_rate
         model.tread_grid_size = args.tread_grid_size
         print(f"[tread] dropout_ratio={model.dropout_ratio} | grid_size={model.tread_grid_size}x{model.tread_grid_size}", flush=True)
-
-    # 5. Build Twin EMA BEFORE compiling `model` (keeps deep-copy uncompiled & clean!)
-    twin_ema = TwinEMA(
-        model,
-        target_decay=args.ema_target_decay,
-        infer_decay=args.ema_infer_decay,
-        infer_on_cpu=args.ema_infer_cpu,
-        warmup_ramp=True,
-    )
-    if args.resume:
-        rp = Path(args.resume)
-        tgt_p = rp.parent / "hdm_ism_v2_ema_target_latest.safetensors"
-        inf_p = rp.parent / "hdm_ism_v2_ema_infer_latest.safetensors"
-        if tgt_p.exists():
-            twin_ema.load_target_state_dict(load_file(str(tgt_p), device="cpu"))
-            print(f"[ema] Restored ema_target from {tgt_p.name}", flush=True)
-        if inf_p.exists():
-            twin_ema.load_infer_state_dict(load_file(str(inf_p), device="cpu"))
-            print(f"[ema] Restored ema_infer from {inf_p.name}", flush=True)
-    print(
-        f"[ema] Twin EMA ready: target_decay={args.ema_target_decay}, infer_decay={args.ema_infer_decay}, "
-        f"infer_on_cpu={args.ema_infer_cpu}",
-        flush=True,
-    )
-
     if args.compile and device.type == "cuda":
         act_budget = max(0.0, min(1.0, float(args.activation_memory_budget)))
-        print(f"Compiling online XUDiT blocks (dynamic=True, functorch.activation_memory_budget={act_budget})...", flush=True)
+        print(f"Compiling XUDiT blocks (dynamic=True, functorch.activation_memory_budget={act_budget})...", flush=True)
         model.compile_blocks(mode="default", dynamic=True, activation_memory_budget=act_budget)
-    if args.compile_ema_target and device.type == "cuda":
-        print("Compiling ema_target XUDiT blocks (dynamic=True) for fast target evaluation...", flush=True)
-        twin_ema.compile_target_blocks(mode="default", dynamic=True)
 
-    # 6. Multi-Level Wavelet Loss + muP Optimizer
-    wavelet_loss_fn = MultiLevelWaveletLoss(
-        num_levels=args.wavelet_levels,
-        diff_type=args.wavelet_diff,
-        huber_c=args.wavelet_huber_c,
-        hf_weight=args.wavelet_hf_weight,
-    )
     optimizer = build_mup_optimizer(
         model,
         base_lr=args.lr,
@@ -1314,88 +1266,26 @@ def main():
     )
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and amp_dtype == torch.float16))
     print(
-        f"[ism] N={args.base_steps} | w_max={args.w_max} (step {args.w_step}) | t_interval={args.t_interval} (HDM t<={1.0 - args.t_interval:.2f}) | "
-        f"wavelet=Haar L={args.wavelet_levels} ({args.wavelet_diff}) | sOT K={args.ot_scale} (pool={max(1, args.ot_scale) * args.batch_size})",
+        f"[optim] {'CautiousAdamW' if args.cautious_wd else 'AdamW'} | muP base_lr={args.lr} | "
+        f"groups={len(optimizer.param_groups)} | schedule=OG unshifted Logit-Normal(0,1) + linear Euler",
         flush=True,
     )
 
-    val_prompts = load_val_prompts(args.val_prompts_file)
+    val_prompts = load_val_prompts(args.val_prompts_file, num_prompts=args.val_num_prompts)
     (out_dir / "val_prompts.txt").write_text("\n".join(f"[{i + 1}] {p}" for i, p in enumerate(val_prompts)), encoding="utf-8")
 
-    # Helper: encode a pooled list of K batches (either uint8 images -> VAE or pre-encoded latents) and run sOT!
-    def _sot_batch_stream(raw_batch_iter):
-        k_pool = max(1, int(args.ot_scale)) if args.ot_scale > 0 else 1
-        while True:
-            pool_x0: list[torch.Tensor] = []
-            pool_pos: list[torch.Tensor] = []
-            pool_ar: list[torch.Tensor] = []
-            pool_caps: list[str] = []
-
-            for _ in range(k_pool):
-                try:
-                    batch_data, pos_b, ar_b, caps_b = next(raw_batch_iter)
-                except StopIteration:
-                    break
-                if use_preencoded:
-                    x0_b = batch_data.to(device=device, dtype=torch.float16, non_blocking=True)
-                else:
-                    # Encode uint8 square crops in fast GPU VAE chunks
-                    u8_gpu = batch_data.to(device=device, non_blocking=True)
-                    chunks = []
-                    for i0 in range(0, u8_gpu.shape[0], args.vae_batch_size):
-                        z_c = encode_eq_sdxl_u8(
-                            vae, u8_gpu[i0 : i0 + args.vae_batch_size], vae_mean, vae_std, amp_dtype
-                        )
-                        chunks.append(z_c.to(torch.float16))
-                    x0_b = torch.cat(chunks, dim=0)
-                pool_x0.append(x0_b)
-                pool_pos.append(pos_b)
-                pool_ar.append(ar_b)
-                pool_caps.extend(caps_b)
-
-            if not pool_x0:
-                return
-
-            all_x0 = torch.cat(pool_x0, dim=0)
-            all_pos = torch.cat(pool_pos, dim=0)
-            all_ar = torch.cat(pool_ar, dim=0)
-            n_tot = all_x0.shape[0]
-
-            if args.ot_scale > 0 and n_tot > 1:
-                all_eps, ot_stats = solve_ot_noise_pairing(all_x0)
-            else:
-                all_eps = torch.randn_like(all_x0, dtype=torch.float32)
-                ot_stats = {"rand_l2": 0.0, "ot_l2": 0.0, "ot_gain_pct": 0.0}
-
-            # Shuffle matched pairs across the K mini-batches so consecutive steps stay mixed
-            perm = torch.randperm(n_tot)
-            perm_gpu = perm.to(device)
-            all_x0 = all_x0[perm_gpu]
-            all_eps = all_eps[perm_gpu]
-            all_pos = all_pos[perm]
-            all_ar = all_ar[perm]
-            perm_list = perm.tolist()
-            all_caps = [pool_caps[i] for i in perm_list]
-
-            for s0 in range(0, n_tot - args.batch_size + 1, args.batch_size):
-                s1 = s0 + args.batch_size
-                yield (
-                    all_x0[s0:s1],
-                    all_eps[s0:s1],
-                    all_pos[s0:s1],
-                    all_ar[s0:s1],
-                    all_caps[s0:s1],
-                    ot_stats,
-                )
-
+    tok_lock = threading.Lock()
+    pin_h2d = device.type == "cuda"
+    save_dtype_map = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": None}
+    tagged_save_dtype = save_dtype_map[args.save_dtype]
     last_val_t = time.time()
     last_save_t = time.time()
 
     def _do_val(step_idx: int, caption: str, extra_log: dict | None = None):
         nonlocal last_val_t
-        with twin_ema.eval_infer_model() as infer_mod:
-            nfe_path, ar_path = run_ism_validation(
-                infer_mod,
+        with tok_lock:
+            g_path, ar_path = run_validation(
+                model,
                 text_encoder,
                 tokenizer,
                 vae,
@@ -1407,30 +1297,25 @@ def main():
                 amp_dtype,
                 prompts=val_prompts,
                 resolution=args.val_res,
-                nfe_list=(1, 2, 4, 8),
-                val_w=args.val_w,
-                base_steps=args.base_steps,
+                num_steps=args.val_steps,
+                cfg_scale=args.val_cfg,
+                tread_gamma2=args.val_tread_gamma2,
                 seed=args.seed,
             )
         if wb is not None:
             import wandb
             payload = {
-                "val/nfe_grid": wandb.Image(str(nfe_path), caption=f"{caption} (1/2/4/8-step)"),
-                "val/ar_grid": wandb.Image(str(ar_path), caption=f"{caption} (Multi-AR 4-step)"),
+                "val/grid": wandb.Image(str(g_path), caption=caption),
+                "val/ar_grid": wandb.Image(str(ar_path), caption=f"{caption} (Multi-AR)"),
             }
             if extra_log:
                 payload.update(extra_log)
             wb.log(payload, step=step_idx)
         last_val_t = time.time()
 
-    save_dtype_map = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": None}
-    tagged_save_dtype = save_dtype_map[args.save_dtype]
-
     def _save_ckpt(tag: str, epoch_idx: int, step_idx: int):
         nonlocal last_save_t
-        online_sd = clean_model_state_dict(model.state_dict())
-        target_sd = twin_ema.state_dict_target()
-        infer_sd = twin_ema.state_dict_infer()
+        clean_sd = clean_state_dict(model.state_dict())
 
         def _atomic_save(sd: dict[str, torch.Tensor], fname: str):
             dst = out_dir / fname
@@ -1438,13 +1323,9 @@ def main():
             save_file(sd, str(tmp))
             os.replace(tmp, dst)
 
-        # Save FP32 *_latest files for lossless resume + compact tagged archival checkpoint
-        _atomic_save(infer_sd, "hdm_ism_v2_ema_infer_latest.safetensors")
-        _atomic_save(cast_state_dict_floating(infer_sd, tagged_save_dtype), f"hdm_ism_v2_{tag}.safetensors")
-        _atomic_save(online_sd, "hdm_ism_v2_online_latest.safetensors")
-        _atomic_save(target_sd, "hdm_ism_v2_ema_target_latest.safetensors")
-
-        pruned = prune_old_checkpoints(out_dir, keep_last_n=args.keep_last_n, prefix="hdm_ism_v2_")
+        _atomic_save(clean_sd, "hdm_v2_latest.safetensors")
+        _atomic_save(cast_state_dict_floating(clean_sd, tagged_save_dtype), f"hdm_v2_{tag}.safetensors")
+        pruned = prune_old_checkpoints(out_dir, keep_last_n=args.keep_last_n, prefix="hdm_v2_")
 
         state_tmp = out_dir / "train_state.json.tmp"
         state_tmp.write_text(
@@ -1453,11 +1334,9 @@ def main():
                     "epoch": epoch_idx,
                     "step": step_idx,
                     "tag": tag,
-                    "latest_infer": "hdm_ism_v2_ema_infer_latest.safetensors",
-                    "latest_online": "hdm_ism_v2_online_latest.safetensors",
-                    "latest_target": "hdm_ism_v2_ema_target_latest.safetensors",
+                    "latest": "hdm_v2_latest.safetensors",
                     "vae": "eq-sdxl-4ch",
-                    "framework": "ism-2510.21250v1",
+                    "schedule": "og_unshifted_logit_normal",
                     "crop_size": args.crop_size,
                     "start_shard": args.start_shard,
                     "num_shards": args.num_shards,
@@ -1473,27 +1352,83 @@ def main():
         last_save_t = time.time()
         prune_msg = f" | pruned {len(pruned)} old: {pruned}" if pruned else ""
         print(
-            f"[ckpt] Saved hdm_ism_v2_{tag}.safetensors ({args.save_dtype} ema_infer) + latest resume trio "
+            f"[ckpt] Saved hdm_v2_{tag}.safetensors ({args.save_dtype}) & hdm_v2_latest.safetensors (fp32) "
             f"(epoch={epoch_idx}, step={step_idx}, keep_last_n={args.keep_last_n}){prune_msg}",
             flush=True,
         )
 
+    def _async_tokenize_prefetch(batch_iter, max_prefetch: int = 6):
+        """Tokenize & pin batches in background thread so GPU never stalls on CPU work."""
+        q: queue.Queue = queue.Queue(maxsize=max_prefetch)
+        stop_ev = threading.Event()
+        sentinel = object()
+
+        def _producer():
+            try:
+                for batch_data, pos_b, ar_b, caps_b in batch_iter:
+                    if stop_ev.is_set():
+                        break
+                    caps_drop = ["" if random.random() < args.cond_drop_prob else c for c in caps_b]
+                    with tok_lock:
+                        toks = tokenizer(
+                            caps_drop,
+                            padding="longest",
+                            pad_to_multiple_of=8,
+                            truncation=True,
+                            max_length=args.max_ctx_len,
+                            return_tensors="pt",
+                        )
+                    inp_ids = toks.input_ids
+                    attn_m = toks.attention_mask
+                    if pin_h2d:
+                        batch_data = batch_data.pin_memory()
+                        pos_b = pos_b.pin_memory()
+                        ar_b = ar_b.pin_memory()
+                        inp_ids = inp_ids.pin_memory()
+                        attn_m = attn_m.pin_memory()
+                    item = (batch_data, pos_b, ar_b, inp_ids, attn_m)
+                    while not stop_ev.is_set():
+                        try:
+                            q.put(item, timeout=0.2)
+                            break
+                        except queue.Full:
+                            continue
+            except Exception as exc:
+                q.put(exc)
+            finally:
+                while True:
+                    try:
+                        q.put(sentinel, timeout=0.2)
+                        break
+                    except queue.Full:
+                        if stop_ev.is_set():
+                            break
+
+        th = threading.Thread(target=_producer, daemon=True)
+        th.start()
+        try:
+            while True:
+                item = q.get()
+                if item is sentinel:
+                    break
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+        finally:
+            stop_ev.set()
+
     if args.val_step0:
         _do_val(args.start_step, f"Step {args.start_step} (init)")
 
-    # 7. Main Training Loop
+    # 4. Main Training Loop
     global_step = int(args.start_step)
-    warmup_cons_steps = 0 if args.resume else int(args.warmup_consistency_steps)
-    synced_after_warmup = (global_step >= warmup_cons_steps)
     ema_loss = None
     micro_idx = 0
     zero_gpu = torch.zeros((), device=device, dtype=torch.float32)
     acc_loss = zero_gpu.clone()
-    acc_vel = zero_gpu.clone()
-    acc_guid = zero_gpu.clone()
-    acc_cons = zero_gpu.clone()
     t_window = time.time()
     imgs_window = 0
+    wait_ms_ema = 0.0
     stop_all = False
     last_epoch = int(args.start_epoch)
 
@@ -1504,65 +1439,56 @@ def main():
         if stop_all:
             break
         last_epoch = epoch
-        raw_iter = iter(data_store.iter_epoch_batches(args.batch_size, epoch_seed=args.seed + epoch * 1009))
-        pbar = tqdm(_sot_batch_stream(raw_iter), desc=f"iSM v2 Ep {epoch}/{args.epochs}", dynamic_ncols=True)
+        raw_iter = data_store.iter_epoch_batches(args.batch_size, epoch_seed=args.seed + epoch * 1009)
+        prefetched = _async_tokenize_prefetch(raw_iter, max_prefetch=6)
+        pbar = tqdm(desc=f"HDM v2 Crop Ep {epoch}/{args.epochs}", dynamic_ncols=True)
 
-        for x0_b, eps_b, pos_b, ar_b, caps_b, ot_stats in pbar:
-            toks = tokenizer(
-                caps_b,
-                padding="longest",
-                pad_to_multiple_of=8,
-                truncation=True,
-                max_length=args.max_ctx_len,
-                return_tensors="pt",
-            )
+        it = iter(prefetched)
+        while True:
+            t_wait0 = time.perf_counter()
+            try:
+                batch_data, pos_b, ar_b, inp_ids, attn_m = next(it)
+            except StopIteration:
+                break
+            wait_ms = (time.perf_counter() - t_wait0) * 1000.0
+            wait_ms_ema = 0.9 * wait_ms_ema + 0.1 * wait_ms
+
+            b = batch_data.shape[0]
+            if use_preencoded:
+                latents = batch_data.to(device=device, dtype=torch.float32, non_blocking=True)
+            else:
+                u8_gpu = batch_data.to(device=device, non_blocking=True)
+                latents = encode_eq_sdxl_u8(vae, u8_gpu, vae_mean, vae_std, amp_dtype)
+
             with torch.no_grad(), torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
-                ctx_cond = text_encoder(
-                    input_ids=toks.input_ids.to(device, non_blocking=True),
-                    attention_mask=toks.attention_mask.to(device, non_blocking=True),
+                ctx = text_encoder(
+                    input_ids=inp_ids.to(device, non_blocking=True),
+                    attention_mask=attn_m.to(device, non_blocking=True),
                 )
 
             pos_gpu = pos_b.to(device=device, dtype=amp_dtype, non_blocking=True)
             ar_gpu = ar_b.to(device=device, dtype=amp_dtype, non_blocking=True)
 
-            cons_active = global_step >= warmup_cons_steps
-            if cons_active and not synced_after_warmup:
-                twin_ema.sync_from_online(model, sync_infer=False)
-                synced_after_warmup = True
-                print(f"[ism] Step {global_step}: Warmup finished -> synced ema_target and enabled L_consistency!", flush=True)
+            # OG unshifted Logit-Normal(0, 1) Rectified Flow
+            noise = torch.randn_like(latents, dtype=torch.float32)
+            t = torch.sigmoid(torch.randn(b, 1, 1, 1, device=device))
+            noisy = t * noise + (1.0 - t) * latents
+            target = noise - latents
 
-            loss, m = compute_ism_batch_step(
-                model,
-                twin_ema.ema_target,
-                wavelet_loss_fn,
-                x0_b,
-                eps_b,
-                ctx_cond,
-                ctx_null_full,
-                pos_gpu,
-                ar_gpu,
-                amp_dtype,
-                enable_consistency=cons_active,
-                consistency_ratio=args.consistency_ratio,
-                guidance_ratio=args.guidance_ratio,
-                cond_drop_prob=args.cond_drop_prob,
-                w_max=args.w_max,
-                w_step=args.w_step,
-                t_interval=args.t_interval,
-                base_steps=args.base_steps,
-                t_sampling=args.t_sampling,
-                alpha=args.alpha,
-                beta=args.beta,
-                gamma=args.gamma,
-            )
+            with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+                pred = model(
+                    noisy.to(amp_dtype),
+                    t.view(b).to(amp_dtype),
+                    ctx=ctx,
+                    pos_map=pos_gpu,
+                    addon_info=ar_gpu,
+                )
 
+            fm_loss = F.mse_loss(pred.float(), target)
             scale_loss = 1.0 / float(args.grad_accum)
-            scaler.scale(loss * scale_loss).backward()
-            acc_loss = acc_loss + m["loss"] * scale_loss
-            acc_vel = acc_vel + m["l_vel"] * scale_loss
-            acc_guid = acc_guid + m["l_guid"] * scale_loss
-            acc_cons = acc_cons + m["l_cons"] * scale_loss
-            imgs_window += x0_b.shape[0]
+            scaler.scale(fm_loss * scale_loss).backward()
+            acc_loss = acc_loss + fm_loss.detach() * scale_loss
+            imgs_window += b
             micro_idx += 1
 
             if micro_idx % args.grad_accum != 0:
@@ -1576,13 +1502,10 @@ def main():
             optimizer.zero_grad(set_to_none=True)
 
             global_step += 1
-            twin_ema.update(model, global_step)
+            pbar.update(1)
 
             if global_step % args.log_every == 0 or global_step == 1:
                 l_val = float(acc_loss.item())
-                v_val = float(acc_vel.item())
-                g_val = float(acc_guid.item())
-                c_val = float(acc_cons.item())
                 ema_loss = l_val if ema_loss is None else 0.98 * ema_loss + 0.02 * l_val
                 dt = max(time.time() - t_window, 1e-6)
                 ips = imgs_window / dt
@@ -1591,32 +1514,24 @@ def main():
 
                 pbar.set_postfix(
                     step=global_step,
+                    fm=f"{l_val:.4f}",
                     ema=f"{ema_loss:.4f}",
-                    vel=f"{v_val:.3f}",
-                    guid=f"{g_val:.3f}",
-                    cons=f"{c_val:.3f}",
-                    ot=f"{ot_stats['ot_gain_pct']:.1f}%",
                     ips=f"{ips:.1f}",
+                    wait=f"{wait_ms_ema:.0f}ms",
                 )
                 if wb is not None:
                     wb.log(
                         {
                             "train/loss": l_val,
                             "train/ema_loss": ema_loss,
-                            "train/l_vel": v_val,
-                            "train/l_guid": g_val,
-                            "train/l_cons": c_val,
-                            "train/ot_gain_pct": ot_stats["ot_gain_pct"],
                             "train/img_per_sec": ips,
+                            "train/data_wait_ms": wait_ms_ema,
                             "train/epoch": epoch,
                         },
                         step=global_step,
                     )
 
             acc_loss.zero_()
-            acc_vel.zero_()
-            acc_guid.zero_()
-            acc_cons.zero_()
 
             now = time.time()
             due_val_step = args.val_every > 0 and (global_step % args.val_every == 0)
@@ -1632,6 +1547,7 @@ def main():
                 stop_all = True
                 break
 
+        pbar.close()
         if args.save_every > 0 and (epoch % args.save_every == 0):
             _save_ckpt(f"epoch_{epoch:03d}", epoch, global_step)
         if not stop_all and args.val_every == 0 and args.val_every_minutes <= 0:

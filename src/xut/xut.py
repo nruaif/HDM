@@ -7,7 +7,7 @@ from .modules.norm import RMSNorm
 from .modules.transformer import TransformerBlock, MMDiTBlock
 from .modules.patch import PatchEmbed, UnPatch
 from .modules.axial_rope import make_axial_pos
-from .modules.time_emb import TimestepEmbedding, ZeroInitScalarEmbedding
+from .modules.time_emb import TimestepEmbedding
 from .modules.norm import RMSNorm, DyT
 from .modules.tag_ple import TagPLEEmbedder
 from .utils import isiterable
@@ -464,7 +464,6 @@ class XUDiT(nn.Module):
         tag_ple_config=None,
         mmdit_layers=0,
         mmdit_separate_attn=True,
-        ism_cond=False,
     ):
         super().__init__()
         self.mmdit_layers = int(mmdit_layers or 0)
@@ -539,13 +538,6 @@ class XUDiT(nn.Module):
         self.time_emb = TimestepEmbedding(dim)
         if double_t:
             self.r_emb = TimestepEmbedding(dim)
-        self.ism_cond = bool(ism_cond)
-        if self.ism_cond:
-            self.d_emb = ZeroInitScalarEmbedding(dim, time_factor=1000.0)
-            self.w_emb = ZeroInitScalarEmbedding(dim, time_factor=100.0)
-        else:
-            self.d_emb = None
-            self.w_emb = None
         if shared_adaln:
             self.shared_adaln_attn = nn.Sequential(
                 nn.LayerNorm(dim),
@@ -742,10 +734,8 @@ class XUDiT(nn.Module):
         tread_rate=None,
         return_enc_out=False,
         tag_ids=None,
-        d=None,
-        w=None,
     ):
-        n, c, h, w_spatial = x.size()
+        n, c, h, w = x.size()
         t = t.reshape(n, -1)
         x, pos_map = self.in_patch(x, pos_map)
         x = x.contiguous()
@@ -753,7 +743,7 @@ class XUDiT(nn.Module):
             pos_map = (
                 make_axial_pos(
                     h // self.patch_size,
-                    w_spatial // self.patch_size,
+                    w // self.patch_size,
                     dtype=x.dtype,
                     device=x.device,
                 )
@@ -763,11 +753,6 @@ class XUDiT(nn.Module):
         t_emb = self.time_emb(t)
         if r is not None:
             t_emb = t_emb + self.r_emb((t - r.reshape(n, -1)))
-        if self.ism_cond:
-            if d is not None:
-                t_emb = t_emb + self.d_emb(d.reshape(n, -1).to(t.dtype))
-            if w is not None:
-                t_emb = t_emb + self.w_emb(w.reshape(n, -1).to(t.dtype))
         if self.class_token is not None and ctx is not None:
             if ctx.ndim == 1:
                 ctx = ctx[:, None]
@@ -870,9 +855,9 @@ class XUDiT(nn.Module):
             )
             rate = tread_rate if tread_rate is not None else (self.dropout_ratio if self.training else 0.0)
             if rate and rate > 0.0:
-                feat_d = x.size(2)
+                d = x.size(2)
                 grid_h = h // self.patch_size
-                grid_w = w_spatial // self.patch_size
+                grid_w = w // self.patch_size
                 if self.tread_grid_size > 1 and grid_h * grid_w == length and grid_h >= self.tread_grid_size and grid_w >= self.tread_grid_size:
                     keep_img, drop_img = self._stratified_grid_tread_indices(
                         n, grid_h, grid_w, float(rate), self.tread_grid_size, x.device
@@ -891,8 +876,8 @@ class XUDiT(nn.Module):
                 else:
                     keep_idx = keep_img
 
-                dropped_part = torch.gather(x, 1, drop_img.unsqueeze(-1).expand(-1, -1, feat_d))
-                x = torch.gather(x, 1, keep_idx.unsqueeze(-1).expand(-1, -1, feat_d))
+                dropped_part = torch.gather(x, 1, drop_img.unsqueeze(-1).expand(-1, -1, d))
+                x = torch.gather(x, 1, keep_idx.unsqueeze(-1).expand(-1, -1, d))
                 raw_pos_map = pos_map
                 if pos_map is not None:
                     pos_map = torch.gather(
@@ -922,12 +907,12 @@ class XUDiT(nn.Module):
             backbone_out, enc_out = backbone_out
         if self.use_tread:
             if did_tread:
-                feat_d = backbone_out.size(2)
+                d = backbone_out.size(2)
                 out = torch.empty(
-                    n, full_length, feat_d, device=backbone_out.device, dtype=backbone_out.dtype
+                    n, full_length, d, device=backbone_out.device, dtype=backbone_out.dtype
                 )
-                out.scatter_(1, drop_img.unsqueeze(-1).expand(-1, -1, feat_d), dropped_part.to(out.dtype))
-                out.scatter_(1, keep_idx.unsqueeze(-1).expand(-1, -1, feat_d), backbone_out)
+                out.scatter_(1, drop_img.unsqueeze(-1).expand(-1, -1, d), dropped_part.to(out.dtype))
+                out.scatter_(1, keep_idx.unsqueeze(-1).expand(-1, -1, d), backbone_out)
                 pos_map = raw_pos_map
             else:
                 out = backbone_out
@@ -944,7 +929,7 @@ class XUDiT(nn.Module):
         else:
             out = backbone_out
         out = out[:, :length]
-        out = self.out_patch(out, h, w_spatial)
+        out = self.out_patch(out, h, w)
 
         if return_enc_out:
             ret_len = xt_selection_length if (self.use_tread and did_tread) else length
