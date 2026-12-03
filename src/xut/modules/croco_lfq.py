@@ -122,30 +122,34 @@ def get_2d_sincos_pos_embed(embed_dim: int, grid_size: tuple[int, int]) -> np.nd
 
 
 class RoPE2D(nn.Module):
-    """Pure-PyTorch vectorized 2D Rotary Positional Embedding matching naver/croco (torch.compile safe)."""
+    """Pure-PyTorch vectorized 2D Rotary Positional Embedding matching naver/croco (100% torch.compile fullgraph safe)."""
 
-    def __init__(self, freq: float = 100.0, f0: float = 1.0, max_grid: int = 64):
+    def __init__(
+        self,
+        freq: float = 100.0,
+        f0: float = 1.0,
+        max_grid: int = 64,
+        head_dims: tuple[int, ...] = (64,),
+    ):
         super().__init__()
         self.base = float(freq)
         self.f0 = float(f0)
         self.max_grid = int(max_grid)
-        self._cache: dict[tuple[int, int, str, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
+        self._precomputed_ds: set[int] = set()
+        for hd in set(int(h) for h in head_dims):
+            assert hd % 2 == 0
+            d = hd // 2
+            cos, sin = self._build_cos_sin(d, self.max_grid, torch.device("cpu"))
+            self.register_buffer(f"_cos_{d}", cos, persistent=False)
+            self.register_buffer(f"_sin_{d}", sin, persistent=False)
+            self._precomputed_ds.add(d)
 
-    def _get_cos_sin(
-        self, d: int, seq_len: int, device: torch.device, dtype: torch.dtype
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        key = (d, seq_len, str(device), dtype)
-        cached = self._cache.get(key)
-        if cached is None:
-            inv_freq = self.f0 / (self.base ** (torch.arange(0, d, 2, device=device, dtype=torch.float32) / float(d)))
-            t = torch.arange(seq_len, device=device, dtype=torch.float32)
-            freqs = torch.einsum("i,j->ij", t, inv_freq)
-            freqs = torch.cat((freqs, freqs), dim=-1)
-            cos = freqs.cos().to(dtype=dtype)
-            sin = freqs.sin().to(dtype=dtype)
-            self._cache[key] = (cos, sin)
-            cached = (cos, sin)
-        return cached
+    def _build_cos_sin(self, d: int, seq_len: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        inv_freq = self.f0 / (self.base ** (torch.arange(0, d, 2, device=device, dtype=torch.float32) / float(d)))
+        t = torch.arange(seq_len, device=device, dtype=torch.float32)
+        freqs = torch.einsum("i,j->ij", t, inv_freq)
+        freqs = torch.cat((freqs, freqs), dim=-1)
+        return freqs.cos(), freqs.sin()
 
     @staticmethod
     def _rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -167,7 +171,12 @@ class RoPE2D(nn.Module):
         """
         assert tokens.size(-1) % 2 == 0
         d = tokens.size(-1) // 2
-        cos, sin = self._get_cos_sin(d, self.max_grid, tokens.device, tokens.dtype)
+        if d in self._precomputed_ds:
+            cos = getattr(self, f"_cos_{d}").to(device=tokens.device, dtype=tokens.dtype)
+            sin = getattr(self, f"_sin_{d}").to(device=tokens.device, dtype=tokens.dtype)
+        else:
+            cos, sin = self._build_cos_sin(d, self.max_grid, tokens.device)
+            cos, sin = cos.to(dtype=tokens.dtype), sin.to(dtype=tokens.dtype)
         y, x = tokens.chunk(2, dim=-1)
         y = self._apply_rope1d(y, positions[:, :, 0], cos, sin)
         x = self._apply_rope1d(x, positions[:, :, 1], cos, sin)
@@ -722,7 +731,9 @@ class CroCoLFQ(nn.Module):
             self.enc_pos_embed = None
             self.dec_pos_embed = None
             freq = float(pos_embed[len("RoPE") :])
-            self.rope = RoPE2D(freq=freq)
+            enc_hd = enc_embed_dim // enc_num_heads
+            dec_hd = dec_embed_dim // dec_num_heads
+            self.rope = RoPE2D(freq=freq, head_dims=(enc_hd, dec_hd))
         else:
             raise ValueError(f"Unsupported pos_embed={pos_embed!r}")
 
@@ -890,18 +901,28 @@ class CroCoLFQ(nn.Module):
 
     def _encode_image(
         self, image: torch.Tensor, do_mask: bool = False, fixed_mask: torch.Tensor | None = None
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         x, pos = self.patch_embed(image)
         if self.enc_pos_embed is not None:
             x = x + self.enc_pos_embed.unsqueeze(0).to(dtype=x.dtype)
         b, n, c = x.shape
         if do_mask:
-            masks = fixed_mask if fixed_mask is not None else self.mask_generator(x)
-            vis_mask = ~masks
-            x = x[vis_mask].view(b, -1, c)
-            posvis = pos[vis_mask].view(b, -1, 2)
+            if fixed_mask is not None:
+                masks = fixed_mask
+                n_vis = int((~fixed_mask[0]).sum().item())
+                ids_keep = masks.to(torch.int32).argsort(dim=1)[:, :n_vis]
+            else:
+                # 100% static-shape gather (zero boolean nonzero / zero torch.compile graph breaks!)
+                n_mask = max(0, min(n - 1, int(round(self.mask_ratio * n))))
+                n_vis = n - n_mask
+                noise = torch.rand(b, n, device=x.device)
+                ids_keep = torch.argsort(noise, dim=1)[:, :n_vis]
+                masks = torch.ones((b, n), dtype=torch.bool, device=x.device).scatter(1, ids_keep, False)
+            x = torch.gather(x, dim=1, index=ids_keep.unsqueeze(-1).expand(-1, -1, c))
+            posvis = torch.gather(pos, dim=1, index=ids_keep.unsqueeze(-1).expand(-1, -1, 2))
         else:
             masks = torch.zeros((b, n), dtype=torch.bool, device=x.device)
+            ids_keep = None
             posvis = pos
 
         for blk in self.enc_blocks:
@@ -910,7 +931,7 @@ class CroCoLFQ(nn.Module):
             else:
                 x = blk(x, posvis)
         x = self.enc_norm(x)
-        return x, pos, masks
+        return x, pos, masks, ids_keep
 
     def _quantize_ref_features(self, feat2: torch.Tensor) -> dict[str, torch.Tensor]:
         b = feat2.shape[0]
@@ -933,12 +954,16 @@ class CroCoLFQ(nn.Module):
         pos1: torch.Tensor,
         masks1: torch.Tensor,
         mem2: torch.Tensor,
+        ids_keep: torch.Tensor | None = None,
     ) -> torch.Tensor:
         visf1 = self.decoder_embed(feat1)
         b, n_vis, c = visf1.shape
         n_total = masks1.size(1)
-        f1 = self.mask_token.expand(b, n_total, c).to(dtype=visf1.dtype).clone()
-        f1[~masks1] = visf1.reshape(b * n_vis, c)
+        if ids_keep is None:
+            ids_keep = masks1.to(torch.int32).argsort(dim=1)[:, :n_vis]
+        # Out-of-place scatter avoids IndexPutBackward0 & compiles cleanly under torch.compile + BF16!
+        f1 = self.mask_token.to(dtype=visf1.dtype).expand(b, n_total, c)
+        f1 = torch.scatter(f1, dim=1, index=ids_keep.unsqueeze(-1).expand(-1, -1, c), src=visf1)
         if self.dec_pos_embed is not None:
             f1 = f1 + self.dec_pos_embed.unsqueeze(0).to(dtype=f1.dtype)
         if n_total == self.dec_abs_sincos.shape[0]:
@@ -980,7 +1005,7 @@ class CroCoLFQ(nn.Module):
         """
         x = imgs if is_normalized else self.preprocess_u8(imgs)
         target_dtype = self.patch_embed.proj.weight.dtype
-        feat2, _, _ = self._encode_image(x.to(dtype=target_dtype), do_mask=False)
+        feat2, _, _, _ = self._encode_image(x.to(dtype=target_dtype), do_mask=False)
         lfq_out = self._quantize_ref_features(feat2)
         return lfq_out["indices"]
 
@@ -998,11 +1023,11 @@ class CroCoLFQ(nn.Module):
         """
         x1 = img1 if is_normalized else self.preprocess_u8(img1)
         target_dtype = self.patch_embed.proj.weight.dtype
-        feat1, pos1, mask1 = self._encode_image(x1.to(dtype=target_dtype), do_mask=True, fixed_mask=fixed_mask)
+        feat1, pos1, mask1, ids_keep1 = self._encode_image(x1.to(dtype=target_dtype), do_mask=True, fixed_mask=fixed_mask)
         mem2 = self.lfq.decode_indices(indices) + self.tok_pos_emb.to(dtype=target_dtype)
         for blk in self.post_q_blocks:
             mem2 = blk(mem2)
-        pred = self._decode_from_mem(feat1, pos1, mask1, mem2)
+        pred = self._decode_from_mem(feat1, pos1, mask1, mem2, ids_keep=ids_keep1)
         target = self.patchify(x1)
         return pred, mask1, target
 
@@ -1018,10 +1043,10 @@ class CroCoLFQ(nn.Module):
             img1: Target image `[B, 3, S, S]` (ImageNet-normalized; will be 90% masked).
             img2: Reference image `[B, 3, S, S]` (ImageNet-normalized; unmasked -> 32 LFQ tokens).
         """
-        feat1, pos1, mask1 = self._encode_image(img1, do_mask=True, fixed_mask=fixed_mask)
-        feat2, _, _ = self._encode_image(img2, do_mask=False)
+        feat1, pos1, mask1, ids_keep1 = self._encode_image(img1, do_mask=True, fixed_mask=fixed_mask)
+        feat2, _, _, _ = self._encode_image(img2, do_mask=False)
         lfq_out = self._quantize_ref_features(feat2)
-        pred = self._decode_from_mem(feat1, pos1, mask1, lfq_out["mem2"])
+        pred = self._decode_from_mem(feat1, pos1, mask1, lfq_out["mem2"], ids_keep=ids_keep1)
         target = self.patchify(img1)
         return {
             "pred": pred,

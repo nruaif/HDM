@@ -293,6 +293,69 @@ def _encode_resized_jpeg_bytes(
     return im_out, buf.getvalue()
 
 
+class _WdsExpandCroCoPairs:
+    """Top-level pickle-safe WebDataset stage: decodes image bytes once -> yields `pairs_per_image` `(u8_1, u8_2)` pairs."""
+
+    IMAGE_KEYS = ("webp", "jpg", "jpeg", "png")
+
+    def __init__(
+        self,
+        img_size: int = 224,
+        ref_scale: tuple[float, float] = (0.75, 1.0),
+        tgt_scale: tuple[float, float] = (0.50, 0.95),
+        min_covis: float = 0.60,
+        min_side: int = 224,
+        max_ar: float = 3.0,
+        color_jitter: float = 0.0,
+        pairs_per_image: int = 2,
+    ):
+        self.img_size = int(img_size)
+        self.ref_scale = ref_scale
+        self.tgt_scale = tgt_scale
+        self.min_covis = float(min_covis)
+        self.min_side = int(min_side)
+        self.max_ar = float(max_ar)
+        self.color_jitter = float(color_jitter)
+        self.pairs_per_image = max(1, int(pairs_per_image))
+
+    def __call__(self, src):
+        for sample in src:
+            img_bytes = None
+            for k in self.IMAGE_KEYS:
+                if k in sample:
+                    img_bytes = sample[k]
+                    break
+            if img_bytes is None:
+                continue
+            try:
+                im = Image.open(io.BytesIO(img_bytes))
+                w, h = im.size
+                if min(w, h) < self.min_side:
+                    continue
+                if max(w, h) / max(1.0, float(min(w, h))) > self.max_ar:
+                    continue
+                if getattr(im, "format", None) == "JPEG":
+                    im.draft("RGB", (self.img_size * 2, self.img_size * 2))
+                im.load()
+                for _ in range(self.pairs_per_image):
+                    yield sample_croco_anime_pair(
+                        im,
+                        img_size=self.img_size,
+                        ref_scale=self.ref_scale,
+                        tgt_scale=self.tgt_scale,
+                        min_covis=self.min_covis,
+                        color_jitter=self.color_jitter,
+                    )
+            except Exception:
+                continue
+
+
+def _collate_u8_pairs(batch: list[tuple[torch.Tensor, torch.Tensor]]) -> tuple[torch.Tensor, torch.Tensor]:
+    t1 = torch.stack([b[0] for b in batch])
+    t2 = torch.stack([b[1] for b in batch])
+    return t1, t2
+
+
 class DanbooruCroCoPairLoader:
     """
     Streaming / Local-Cached loader for real anime images (`nyanko-devs/danbooru2026`),
@@ -326,6 +389,7 @@ class DanbooruCroCoPairLoader:
         decode_workers: int = 0,
         pairs_per_image: int = 2,
         shuffle_buffer: int = 512,
+        use_webdataset: bool = True,
         keep_tar_cache: bool = False,
     ):
         self.danbooru_repo = danbooru_repo
@@ -349,6 +413,7 @@ class DanbooruCroCoPairLoader:
         self.decode_workers = auto_w if int(decode_workers) <= 0 else max(1, int(decode_workers))
         self.pairs_per_image = max(1, int(pairs_per_image))
         self.shuffle_buffer = max(0, int(shuffle_buffer))
+        self.use_webdataset = bool(use_webdataset)
         self.keep_tar_cache = bool(keep_tar_cache)
 
     def _cached_shard_path(self, sp: str) -> Path | None:
@@ -631,21 +696,20 @@ class DanbooruCroCoPairLoader:
                     if tmp_cache_tar is not None:
                         out_tf = tarfile.open(tmp_cache_tar, "w")
 
-                    with tarfile.open(local_tar, "r") as tf:
-                        # Shuffle members inside every shard -> mixes 2005..2026 images uniformly!
-                        members = [
-                            m for m in tf.getmembers()
-                            if m.isfile()
-                            and "." in m.name.rsplit("/", 1)[-1]
-                            and m.name.rsplit(".", 1)[1].lower() in ("webp", "png", "jpg", "jpeg")
-                        ]
-                        rng.shuffle(members)
-
+                    # Pure sequential streaming tar read (1 MB buffer, ZERO getmembers/random seeks on /data!)
+                    with tarfile.open(local_tar, "r|", bufsize=1024 * 1024) as tf:
                         if out_tf is not None:
-                            for m in members:
+                            for m in tf:
                                 if stop_ev.is_set():
                                     break
-                                stem = m.name.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+                                if not m.isfile():
+                                    continue
+                                name = m.name.rsplit("/", 1)[-1]
+                                if "." not in name:
+                                    continue
+                                stem, ext = name.rsplit(".", 1)
+                                if ext.lower() not in ("webp", "png", "jpg", "jpeg"):
+                                    continue
                                 fobj = tf.extractfile(m)
                                 if fobj is None:
                                     continue
@@ -669,9 +733,16 @@ class DanbooruCroCoPairLoader:
                             if not stop_ev.is_set():
                                 completed_cleanly = True
                         else:
-                            for m in members:
+                            for m in tf:
                                 if stop_ev.is_set():
                                     break
+                                if not m.isfile():
+                                    continue
+                                name = m.name.rsplit("/", 1)[-1]
+                                if "." not in name:
+                                    continue
+                                if name.rsplit(".", 1)[1].lower() not in ("webp", "png", "jpg", "jpeg"):
+                                    continue
                                 fobj = tf.extractfile(m)
                                 if fobj is None:
                                     continue
@@ -704,6 +775,50 @@ class DanbooruCroCoPairLoader:
             dec_pool.shutdown(wait=False, cancel_futures=True)
 
     def iter_epoch_batches(self, batch_size: int, epoch_seed: int, pin_memory: bool = True, max_prefetch: int = 12):
+        # Fast multi-process WebDataset path for local .tar shards (zero GIL, zero random seeks, parallel shards!)
+        if (
+            self.use_webdataset
+            and not (self.local_img_dir and Path(self.local_img_dir).is_dir())
+            and self.shard_paths
+            and all(self._is_already_local(sp) is not None for sp in self.shard_paths)
+        ):
+            try:
+                import webdataset as wds
+            except ImportError:
+                wds = None
+                print("[croco-data] webdataset not installed; using sequential tar threadpool fallback (pip install webdataset for multi-process speed!).", flush=True)
+
+            if wds is not None:
+                urls = [str(self._is_already_local(sp)) for sp in self.shard_paths]
+                random.Random(epoch_seed).shuffle(urls)
+                n_workers = min(16, self.decode_workers, len(urls))
+                buf_sz = max(batch_size * 2, self.shuffle_buffer) if self.shuffle_buffer > 0 else 0
+                stages = [
+                    wds.SimpleShardList(urls),
+                    wds.split_by_worker,
+                    wds.tarfile_to_samples(handler=wds.ignore_and_continue),
+                    _WdsExpandCroCoPairs(
+                        img_size=self.img_size,
+                        ref_scale=self.ref_scale,
+                        tgt_scale=self.tgt_scale,
+                        min_covis=self.min_covis,
+                        min_side=self.min_side,
+                        max_ar=self.max_ar,
+                        color_jitter=self.color_jitter,
+                        pairs_per_image=self.pairs_per_image,
+                    ),
+                ]
+                if buf_sz > 0:
+                    stages.append(wds.shuffle(buf_sz, initial=min(128, buf_sz)))
+                stages.append(wds.batched(batch_size, partial=False, collation_fn=_collate_u8_pairs))
+                pipeline = wds.DataPipeline(*stages)
+                loader_kwargs = dict(batch_size=None, num_workers=n_workers, pin_memory=pin_memory)
+                if n_workers > 0:
+                    loader_kwargs["prefetch_factor"] = 4
+                wl = wds.WebLoader(pipeline, **loader_kwargs)
+                yield from wl
+                return
+
         q: queue.Queue = queue.Queue(maxsize=max_prefetch)
         stop_ev = threading.Event()
         sentinel = object()
@@ -943,6 +1058,8 @@ def parse_args():
     p.add_argument("--decode_workers", type=int, default=0, help="CPU WebP decode threads (0 = auto min(24, max(8, cpu_count)))")
     p.add_argument("--pairs_per_image", type=int, default=2, help="Distinct random cross-view pairs sampled per decoded 4MP WebP (shuffled across batches)")
     p.add_argument("--shuffle_buffer", type=int, default=512, help="Pair shuffle ring-buffer size so pairs from the same image spread across batches")
+    p.add_argument("--use_webdataset", action="store_true", default=True, help="Use multi-process WebDataset WebLoader on local .tar shards (recommended)")
+    p.add_argument("--no_use_webdataset", dest="use_webdataset", action="store_false")
     p.add_argument("--keep_tar_cache", action="store_true", default=False)
 
     # CroCo Architecture & LFQ (32 x 2^12 = 4,096)
@@ -1077,11 +1194,12 @@ def main():
         decode_workers=args.decode_workers,
         pairs_per_image=args.pairs_per_image,
         shuffle_buffer=args.shuffle_buffer,
+        use_webdataset=args.use_webdataset,
         keep_tar_cache=args.keep_tar_cache,
     )
     print(
         f"[croco-data] decode_workers={loader.decode_workers} | pairs_per_image={loader.pairs_per_image} | "
-        f"shuffle_buffer={loader.shuffle_buffer} | in-shard member shuffling=ON",
+        f"shuffle_buffer={loader.shuffle_buffer} | webdataset={loader.use_webdataset}",
         flush=True,
     )
 

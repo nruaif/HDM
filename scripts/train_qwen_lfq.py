@@ -101,6 +101,66 @@ def _crop_reference_square(img: Image.Image, img_size: int = 224, jitter_scale: 
     return torch.from_numpy(np.asarray(im_sq, dtype=np.uint8).transpose(2, 0, 1).copy())
 
 
+class _WdsDanbooruCaptionDecoder:
+    """Top-level pickle-safe WebDataset stage for Stage 2 (opens mmap CompactDanbooruIndex lazily per worker)."""
+
+    IMAGE_KEYS = ("webp", "jpg", "jpeg", "png")
+
+    def __init__(
+        self,
+        index_dir: str,
+        img_size: int = 224,
+        tag_dropout: float = 0.10,
+        min_side: int = 224,
+        max_ar: float = 3.0,
+    ):
+        self.index_dir = str(index_dir)
+        self.img_size = int(img_size)
+        self.tag_dropout = float(tag_dropout)
+        self.min_side = int(min_side)
+        self.max_ar = float(max_ar)
+
+    def __call__(self, src):
+        idx = CompactDanbooruIndex(Path(self.index_dir))
+        try:
+            for sample in src:
+                key = str(sample.get("__key__", ""))
+                stem = key.rsplit("/", 1)[-1]
+                pm = POST_ID_RE.search(stem)
+                if pm is None:
+                    continue
+                raw_cap = idx.get(int(pm.group(1)))
+                if not raw_cap:
+                    continue
+                img_bytes = None
+                for k in self.IMAGE_KEYS:
+                    if k in sample:
+                        img_bytes = sample[k]
+                        break
+                if img_bytes is None:
+                    continue
+                try:
+                    im = Image.open(io.BytesIO(img_bytes))
+                    w, h = im.size
+                    if min(w, h) < self.min_side:
+                        continue
+                    if max(w, h) / max(1.0, float(min(w, h))) > self.max_ar:
+                        continue
+                    if getattr(im, "format", None) == "JPEG":
+                        im.draft("RGB", (self.img_size * 2, self.img_size * 2))
+                    u8 = _crop_reference_square(im, img_size=self.img_size, jitter_scale=0.90)
+                    cap = normalize_anima_caption(raw_cap, tag_shuffle=True, tag_dropout=self.tag_dropout, required_tag=None)
+                    yield u8, cap
+                except Exception:
+                    continue
+        finally:
+            idx.close()
+
+
+def _collate_u8_caps(batch: list[tuple[torch.Tensor, str]]) -> tuple[torch.Tensor, list[str]]:
+    return torch.stack([b[0] for b in batch]), [b[1] for b in batch]
+
+
 class DanbooruImageCaptionLoader:
     """Zero-disk Xet streaming loader emitting `(u8_img [3, S, S], anima_caption)` from Danbooru2026."""
 
@@ -183,19 +243,18 @@ class DanbooruImageCaptionLoader:
 
                 in_flight: deque = deque()
                 try:
-                    with tarfile.open(local_tar, "r") as tf:
-                        # Shuffle tar members so modulo-sharded 2005..2026 images mix uniformly
-                        members = [
-                            m for m in tf.getmembers()
-                            if m.isfile()
-                            and "." in m.name.rsplit("/", 1)[-1]
-                            and m.name.rsplit(".", 1)[1].lower() in ("webp", "png", "jpg", "jpeg")
-                        ]
-                        rng.shuffle(members)
-                        for m in members:
+                    with tarfile.open(local_tar, "r|", bufsize=1024 * 1024) as tf:
+                        for m in tf:
                             if stop_ev.is_set():
                                 break
-                            stem = m.name.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+                            if not m.isfile():
+                                continue
+                            name = m.name.rsplit("/", 1)[-1]
+                            if "." not in name:
+                                continue
+                            stem, ext = name.rsplit(".", 1)
+                            if ext.lower() not in ("webp", "png", "jpg", "jpeg"):
+                                continue
                             pm = POST_ID_RE.search(stem)
                             if pm is None:
                                 continue
@@ -224,6 +283,35 @@ class DanbooruImageCaptionLoader:
             dec_pool.shutdown(wait=False, cancel_futures=True)
 
     def iter_epoch_batches(self, batch_size: int, epoch_seed: int, max_prefetch: int = 8):
+        if self.shard_paths and all(Path(sp).is_file() for sp in self.shard_paths):
+            try:
+                import webdataset as wds
+            except ImportError:
+                wds = None
+            if wds is not None:
+                urls = list(self.shard_paths)
+                random.Random(epoch_seed).shuffle(urls)
+                n_workers = min(16, self.decode_workers, len(urls))
+                pipeline = wds.DataPipeline(
+                    wds.SimpleShardList(urls),
+                    wds.split_by_worker,
+                    wds.tarfile_to_samples(handler=wds.ignore_and_continue),
+                    _WdsDanbooruCaptionDecoder(
+                        index_dir=str(self.index.index_dir),
+                        img_size=self.img_size,
+                        tag_dropout=self.tag_dropout,
+                        min_side=self.min_side,
+                        max_ar=self.max_ar,
+                    ),
+                    wds.shuffle(512, initial=128),
+                    wds.batched(batch_size, partial=False, collation_fn=_collate_u8_caps),
+                )
+                kwargs = dict(batch_size=None, num_workers=n_workers)
+                if n_workers > 0:
+                    kwargs["prefetch_factor"] = 4
+                yield from wds.WebLoader(pipeline, **kwargs)
+                return
+
         q: queue.Queue = queue.Queue(maxsize=max_prefetch)
         stop_ev = threading.Event()
         sentinel = object()

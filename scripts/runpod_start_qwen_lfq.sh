@@ -5,6 +5,7 @@ mkdir -p /data /data/hf_cache /data/outputs/qwen_lfq
 
 git -C /data/HDM pull origin main || true
 python3 -c "import pyarrow" 2>/dev/null || pip install -q pyarrow
+python3 -c "import webdataset" 2>/dev/null || pip install -q webdataset
 
 CROCO_CKPT="/data/outputs/croco_lfq/croco_lfq_latest.safetensors"
 OUT_DIR="/data/outputs/qwen_lfq"

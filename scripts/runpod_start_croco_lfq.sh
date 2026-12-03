@@ -4,6 +4,7 @@ set -euo pipefail
 mkdir -p /data /data/hf_cache /data/hf_cache/croco /data/outputs/croco_lfq
 
 git -C /data/HDM pull origin main || true
+python3 -c "import webdataset" 2>/dev/null || pip install -q webdataset
 
 OUT_DIR="/data/outputs/croco_lfq"
 RESUME_ARGS=()
