@@ -37,8 +37,8 @@ fi
         --danbooru_start_shard 0 \
         --danbooru_num_shards 80 \
         --local_cache_dir /data/danbooru_cache_80 \
-        --cache_short_side 384 \
-        --cache_quality 90 \
+        --cache_short_side 0 \
+        --download_workers 8 \
         --croco_preset vit_base \
         --croco_cache_dir /data/hf_cache/croco \
         --img_size 224 \

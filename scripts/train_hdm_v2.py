@@ -2126,7 +2126,11 @@ def main():
                 hf_token=hf_token,
             )
             if args.danbooru_local_dir and Path(args.danbooru_local_dir).is_dir():
-                all_local_dan = sorted(str(p) for p in Path(args.danbooru_local_dir).glob("*.tar") if p.is_file())
+                dan_root = Path(args.danbooru_local_dir)
+                all_local_dan = sorted(
+                    str(p) for p in dan_root.rglob("*.tar")
+                    if p.is_file() and not any(part.startswith(".") for part in p.relative_to(dan_root).parts)
+                )
                 dan_shards = filter_shard_range(all_local_dan, args.danbooru_start_shard, args.danbooru_num_shards)
                 if not dan_shards:
                     dan_shards = (

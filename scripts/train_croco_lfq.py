@@ -54,7 +54,7 @@ for _p in (str(SRC_DIR), str(SCRIPTS_DIR)):
 import numpy as np
 import torch
 import torch.nn as nn
-from huggingface_hub import HfApi, hf_hub_download
+from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 from huggingface_hub.utils import get_token
 from PIL import Image, ImageDraw, ImageEnhance
 from safetensors.torch import load_file, save_file
@@ -252,7 +252,10 @@ def list_local_tar_shards(local_dir: str | Path, start_shard: int = 0, num_shard
     root = Path(local_dir)
     if not root.is_dir():
         return []
-    tars = sorted(str(p) for p in root.glob("*.tar") if p.is_file())
+    tars = sorted(
+        str(p) for p in root.rglob("*.tar")
+        if p.is_file() and not any(part.startswith(".") for part in p.relative_to(root).parts)
+    )
     if not tars:
         return []
     end_excl = start_shard + num_shards if num_shards > 0 else 10**9
@@ -309,8 +312,9 @@ class DanbooruCroCoPairLoader:
         shard_paths: list[str],
         local_img_dir: str = "",
         local_cache_dir: str = "",
-        cache_short_side: int = 384,
+        cache_short_side: int = 0,
         cache_quality: int = 90,
+        download_workers: int = 8,
         img_size: int = 224,
         ref_scale: tuple[float, float] = (0.75, 1.0),
         tgt_scale: tuple[float, float] = (0.50, 0.95),
@@ -332,6 +336,7 @@ class DanbooruCroCoPairLoader:
             self.local_cache_dir.mkdir(parents=True, exist_ok=True)
         self.cache_short_side = int(cache_short_side)
         self.cache_quality = int(cache_quality)
+        self.download_workers = max(1, int(download_workers))
         self.img_size = int(img_size)
         self.ref_scale = ref_scale
         self.tgt_scale = tgt_scale
@@ -349,15 +354,18 @@ class DanbooruCroCoPairLoader:
     def _cached_shard_path(self, sp: str) -> Path | None:
         if self.local_cache_dir is None:
             return None
+        if self.cache_short_side <= 0:
+            return self.local_cache_dir / sp
         return self.local_cache_dir / Path(sp).name
 
     def _is_already_local(self, sp: str) -> Path | None:
         p = Path(sp)
         if p.is_file():
             return p
-        cp = self._cached_shard_path(sp)
-        if cp is not None and cp.is_file():
-            return cp
+        if self.local_cache_dir is not None:
+            for cand in (self.local_cache_dir / sp, self.local_cache_dir / Path(sp).name):
+                if cand.is_file():
+                    return cand
         return None
 
     def _decode_one(self, img_bytes: bytes) -> list[tuple[torch.Tensor, torch.Tensor]]:
@@ -421,31 +429,59 @@ class DanbooruCroCoPairLoader:
 
     def precache_all_shards(self, seed: int = 42):
         """
-        Pre-download & build compact resized `.tar` shards for ALL `self.shard_paths` into
-        `self.local_cache_dir`, skipping any shard already present on disk (resumable & atomic!).
+        Pre-download & cache ALL `self.shard_paths` into `self.local_cache_dir`, skipping any shard
+        already present on disk (resumable & atomic!).
+        - When `cache_short_side <= 0` (default): uses parallel `snapshot_download` directly into
+          `local_cache_dir` (raw `.tar` files, zero double copy, full Xet multi-worker speed!).
+        - When `cache_short_side > 0`: downloads via Xet and writes compact resized JPEG `.tar`s.
         """
-        import shutil
         from collections import deque
 
-        assert self.local_cache_dir is not None, "--precache_only requires --local_cache_dir!"
+        assert self.local_cache_dir is not None, "--local_cache_dir is required for pre-caching!"
         missing = [sp for sp in self.shard_paths if self._is_already_local(sp) is None]
         already = len(self.shard_paths) - len(missing)
+        mode_s = f"RAW .tar (snapshot_download, {self.download_workers} workers)" if self.cache_short_side <= 0 else f"resized short_side={self.cache_short_side}px (q={self.cache_quality})"
         print(
             f"[precache] Target={len(self.shard_paths)} shards in {self.local_cache_dir} | "
-            f"already_cached={already} | to_build={len(missing)} | "
-            f"short_side={self.cache_short_side}px (q={self.cache_quality}) | workers={self.decode_workers}",
+            f"already_cached={already} | to_download={len(missing)} | mode={mode_s}",
             flush=True,
         )
         if not missing:
-            tot_gb = sum(p.stat().st_size for p in self.local_cache_dir.glob("*.tar")) / (1024**3)
-            print(f"[precache] All {len(self.shard_paths)} shards already cached ({tot_gb:.2f} GB)!", flush=True)
+            tot_gb = sum(
+                p.stat().st_size for p in self.local_cache_dir.rglob("*.tar")
+                if p.is_file() and not any(part.startswith(".") for part in p.relative_to(self.local_cache_dir).parts)
+            ) / (1024**3)
+            print(f"[precache] All {len(self.shard_paths)} shards already on disk ({tot_gb:.2f} GB)!", flush=True)
+            return
+
+        t_start = time.time()
+        if self.cache_short_side <= 0:
+            print(
+                f"[precache] Downloading {len(missing)} raw .tar shards straight into {self.local_cache_dir} "
+                f"via parallel Xet (max_workers={self.download_workers})...",
+                flush=True,
+            )
+            snapshot_download(
+                repo_id=self.danbooru_repo,
+                repo_type="dataset",
+                allow_patterns=missing,
+                local_dir=str(self.local_cache_dir),
+                token=self.hf_token,
+                max_workers=self.download_workers,
+            )
+            cached_tars = list_local_tar_shards(self.local_cache_dir)
+            tot_gb = sum(Path(p).stat().st_size for p in cached_tars) / (1024**3)
+            print(
+                f"[precache] Done! {len(cached_tars)} raw .tar shards ready in {self.local_cache_dir} "
+                f"({tot_gb:.2f} GB in {(time.time() - t_start) / 60:.1f} min).",
+                flush=True,
+            )
             return
 
         rng = random.Random(seed)
         dl_pool = ThreadPoolExecutor(max_workers=1)
         dec_pool = ThreadPoolExecutor(max_workers=self.decode_workers)
         max_in_flight = self.decode_workers * 4
-        t_start = time.time()
         total_imgs = 0
         try:
             next_dl = dl_pool.submit(_download_tar_xet, self.danbooru_repo, missing[0], self.hf_token)
@@ -462,44 +498,41 @@ class DanbooruCroCoPairLoader:
                     next_dl = dl_pool.submit(_download_tar_xet, self.danbooru_repo, missing[idx + 1], self.hf_token)
 
                 dst_tar = self._cached_shard_path(sp)
+                dst_tar.parent.mkdir(parents=True, exist_ok=True)
                 tmp_tar = dst_tar.with_suffix(".tar.tmp")
                 n_written = 0
                 try:
-                    if self.cache_short_side <= 0:
-                        shutil.copyfile(raw_tar, tmp_tar)
-                        os.replace(tmp_tar, dst_tar)
-                    else:
-                        in_flight: deque = deque()
-                        with tarfile.open(raw_tar, "r") as tf, tarfile.open(tmp_tar, "w") as out_tf:
-                            members = [
-                                m for m in tf.getmembers()
-                                if m.isfile()
-                                and "." in m.name.rsplit("/", 1)[-1]
-                                and m.name.rsplit(".", 1)[1].lower() in ("webp", "png", "jpg", "jpeg")
-                            ]
-                            rng.shuffle(members)
-                            for m in members:
-                                stem = m.name.rsplit("/", 1)[-1].rsplit(".", 1)[0]
-                                fobj = tf.extractfile(m)
-                                if fobj is None:
-                                    continue
-                                in_flight.append(dec_pool.submit(self._decode_and_cache_one, stem, fobj.read(), False))
-                                if len(in_flight) >= max_in_flight:
-                                    fname, jbytes, _ = in_flight.popleft().result()
-                                    if fname and jbytes:
-                                        ti = tarfile.TarInfo(name=fname)
-                                        ti.size = len(jbytes)
-                                        out_tf.addfile(ti, io.BytesIO(jbytes))
-                                        n_written += 1
-                            while in_flight:
+                    in_flight: deque = deque()
+                    with tarfile.open(raw_tar, "r") as tf, tarfile.open(tmp_tar, "w") as out_tf:
+                        members = [
+                            m for m in tf.getmembers()
+                            if m.isfile()
+                            and "." in m.name.rsplit("/", 1)[-1]
+                            and m.name.rsplit(".", 1)[1].lower() in ("webp", "png", "jpg", "jpeg")
+                        ]
+                        rng.shuffle(members)
+                        for m in members:
+                            stem = m.name.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+                            fobj = tf.extractfile(m)
+                            if fobj is None:
+                                continue
+                            in_flight.append(dec_pool.submit(self._decode_and_cache_one, stem, fobj.read(), False))
+                            if len(in_flight) >= max_in_flight:
                                 fname, jbytes, _ = in_flight.popleft().result()
                                 if fname and jbytes:
                                     ti = tarfile.TarInfo(name=fname)
                                     ti.size = len(jbytes)
                                     out_tf.addfile(ti, io.BytesIO(jbytes))
                                     n_written += 1
-                        os.replace(tmp_tar, dst_tar)
-                        total_imgs += n_written
+                        while in_flight:
+                            fname, jbytes, _ = in_flight.popleft().result()
+                            if fname and jbytes:
+                                ti = tarfile.TarInfo(name=fname)
+                                ti.size = len(jbytes)
+                                out_tf.addfile(ti, io.BytesIO(jbytes))
+                                n_written += 1
+                    os.replace(tmp_tar, dst_tar)
+                    total_imgs += n_written
                 except Exception as e:
                     tmp_tar.unlink(missing_ok=True)
                     print(f"[precache warn] Error caching {sp}: {e}", flush=True)
@@ -894,10 +927,13 @@ def parse_args():
     p.add_argument("--danbooru_start_shard", type=int, default=0)
     p.add_argument("--danbooru_num_shards", type=int, default=0, help="0 = all original/data-*.tar shards (e.g. 80 for 80-shard local cache)")
     p.add_argument("--local_img_dir", type=str, default="", help="Optional local folder of anime images (skips HF)")
-    p.add_argument("--local_cache_dir", type=str, default="", help="Local dir (e.g. /data/danbooru_cache_80) to cache & reuse compact resized .tar shards")
-    p.add_argument("--cache_short_side", type=int, default=384, help="Downscale shortest side to this px in local cache (384=~22GB/80 shards, 512=~35GB reusable for DiT, 0=raw .tar)")
-    p.add_argument("--cache_quality", type=int, default=90, help="JPEG quality for cached resized shards")
-    p.add_argument("--precache_only", action="store_true", default=False, help="Pre-download & cache all selected shards into --local_cache_dir, then exit")
+    p.add_argument("--local_cache_dir", type=str, default="", help="Local dir (e.g. /data/danbooru_cache_80) to download & store local .tar shards (no streaming)")
+    p.add_argument("--cache_short_side", type=int, default=0, help="0 = download raw .tar files as-is via parallel Xet (default); >0 (e.g. 384 or 512) = resize into compact JPEG .tars")
+    p.add_argument("--cache_quality", type=int, default=90, help="JPEG quality when --cache_short_side > 0")
+    p.add_argument("--download_workers", type=int, default=8, help="Parallel Xet download workers for raw .tar caching")
+    p.add_argument("--precache_first", action="store_true", default=True, help="When --local_cache_dir is set, finish downloading all selected shards before training starts (no streaming wait!)")
+    p.add_argument("--no_precache_first", dest="precache_first", action="store_false")
+    p.add_argument("--precache_only", action="store_true", default=False, help="Download/cache all selected shards into --local_cache_dir, then exit")
     p.add_argument("--min_side", type=int, default=224)
     p.add_argument("--max_ar", type=float, default=3.0)
     p.add_argument("--ref_scale_min", type=float, default=0.75)
@@ -1029,6 +1065,7 @@ def main():
         local_cache_dir=args.local_cache_dir,
         cache_short_side=args.cache_short_side,
         cache_quality=args.cache_quality,
+        download_workers=args.download_workers,
         img_size=args.img_size,
         ref_scale=(args.ref_scale_min, 1.0),
         tgt_scale=(args.tgt_scale_min, 0.95),
@@ -1051,6 +1088,13 @@ def main():
     if args.precache_only:
         loader.precache_all_shards(seed=args.seed)
         return
+    if args.local_cache_dir and args.precache_first:
+        loader.precache_all_shards(seed=args.seed)
+        # Refresh shard_paths to exact local paths on disk (100% local, zero network during training!)
+        local_ready = list_local_tar_shards(args.local_cache_dir, args.danbooru_start_shard, args.danbooru_num_shards)
+        if local_ready:
+            loader.shard_paths = local_ready[: args.danbooru_num_shards] if args.danbooru_num_shards > 0 else local_ready
+            print(f"[croco-data] Training strictly off {len(loader.shard_paths)} local .tar shards in {args.local_cache_dir}!", flush=True)
 
     preset = CROCO_V2_PRESETS[args.croco_preset]
     model = CroCoLFQ(
