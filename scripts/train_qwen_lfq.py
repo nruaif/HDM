@@ -156,20 +156,30 @@ class DanbooruImageCaptionLoader:
         dl_pool = ThreadPoolExecutor(max_workers=1)
         dec_pool = ThreadPoolExecutor(max_workers=self.decode_workers)
         max_in_flight = self.decode_workers * 4
+
+        def _submit_if_remote(sp_str: str):
+            if Path(sp_str).is_file():
+                return None
+            return dl_pool.submit(_download_tar_xet, self.danbooru_repo, sp_str, self.hf_token)
+
         try:
-            next_dl = dl_pool.submit(_download_tar_xet, self.danbooru_repo, order[0], self.hf_token) if order else None
+            next_dl = _submit_if_remote(order[0]) if order else None
             for idx, sp in enumerate(order):
                 if stop_ev.is_set():
                     break
-                try:
-                    local_tar = next_dl.result()
-                except Exception as e:
-                    print(f"[qwen-data warn] Failed downloading {sp}: {e}", flush=True)
-                    if idx + 1 < len(order):
-                        next_dl = dl_pool.submit(_download_tar_xet, self.danbooru_repo, order[idx + 1], self.hf_token)
-                    continue
+                is_local = Path(sp).is_file()
+                if is_local:
+                    local_tar = sp
+                else:
+                    try:
+                        local_tar = next_dl.result()
+                    except Exception as e:
+                        print(f"[qwen-data warn] Failed downloading {sp}: {e}", flush=True)
+                        if idx + 1 < len(order):
+                            next_dl = _submit_if_remote(order[idx + 1])
+                        continue
                 if idx + 1 < len(order):
-                    next_dl = dl_pool.submit(_download_tar_xet, self.danbooru_repo, order[idx + 1], self.hf_token)
+                    next_dl = _submit_if_remote(order[idx + 1])
 
                 in_flight: deque = deque()
                 try:
@@ -207,7 +217,7 @@ class DanbooruImageCaptionLoader:
                 except Exception as e:
                     print(f"[qwen-data warn] Error reading {sp}: {e}", flush=True)
                 finally:
-                    if not self.keep_tar_cache:
+                    if not is_local and not self.keep_tar_cache:
                         _cleanup_cached_tar(local_tar)
         finally:
             dl_pool.shutdown(wait=False, cancel_futures=True)
@@ -455,6 +465,7 @@ def parse_args():
 
     # Data (`nyanko-devs/danbooru2026`, Anima tag format)
     p.add_argument("--danbooru_repo", type=str, default="nyanko-devs/danbooru2026")
+    p.add_argument("--local_cache_dir", type=str, default="", help="Optional dir of pre-cached local .tar shards (e.g. /data/danbooru_cache_80 built by Stage 1)")
     p.add_argument("--danbooru_start_shard", type=int, default=0)
     p.add_argument("--danbooru_num_shards", type=int, default=0)
     p.add_argument("--danbooru_meta_parquet", type=str, default="")
@@ -606,12 +617,20 @@ def main():
         min_year=args.danbooru_min_year,
         hf_token=hf_token,
     )
-    shards = list_danbooru_shards(
-        args.danbooru_repo,
-        start_shard=args.danbooru_start_shard,
-        num_shards=args.danbooru_num_shards,
-        hf_token=hf_token,
-    )
+    if args.local_cache_dir and Path(args.local_cache_dir).is_dir():
+        from train_croco_lfq import list_local_tar_shards
+        shards = list_local_tar_shards(
+            args.local_cache_dir, start_shard=args.danbooru_start_shard, num_shards=args.danbooru_num_shards
+        )
+        assert shards, f"No .tar shards found in --local_cache_dir {args.local_cache_dir}!"
+        print(f"[qwen-data] Using {len(shards)} pre-cached local shards from {args.local_cache_dir}", flush=True)
+    else:
+        shards = list_danbooru_shards(
+            args.danbooru_repo,
+            start_shard=args.danbooru_start_shard,
+            num_shards=args.danbooru_num_shards,
+            hf_token=hf_token,
+        )
     loader = DanbooruImageCaptionLoader(
         danbooru_repo=args.danbooru_repo,
         shard_paths=shards,

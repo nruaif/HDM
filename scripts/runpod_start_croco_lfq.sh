@@ -34,6 +34,11 @@ fi
     HF_HOME=/data/hf_cache \
     exec python3 -u /data/HDM/scripts/train_croco_lfq.py \
         --danbooru_repo nyanko-devs/danbooru2026 \
+        --danbooru_start_shard 0 \
+        --danbooru_num_shards 80 \
+        --local_cache_dir /data/danbooru_cache_80 \
+        --cache_short_side 384 \
+        --cache_quality 90 \
         --croco_preset vit_base \
         --croco_cache_dir /data/hf_cache/croco \
         --img_size 224 \

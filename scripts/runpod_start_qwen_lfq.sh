@@ -37,6 +37,9 @@ fi
     exec python3 -u /data/HDM/scripts/train_qwen_lfq.py \
         --croco_lfq_ckpt "$CROCO_CKPT" \
         --danbooru_repo nyanko-devs/danbooru2026 \
+        --local_cache_dir /data/danbooru_cache_80 \
+        --danbooru_start_shard 0 \
+        --danbooru_num_shards 80 \
         --danbooru_index_dir /tmp/danbooru2026_anima_index \
         --qwen_repo KBlueLeaf/HDM-xut-340M-anime \
         --qwen_subfolder text_encoder \

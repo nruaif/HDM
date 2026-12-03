@@ -1005,19 +1005,28 @@ class DanbooruShiftedCropLoader:
                 order = list(self.shard_paths)
                 rng.shuffle(order)
 
-                next_dl = dl_pool.submit(_download_tar_xet, self.danbooru_repo, order[0], self.hf_token) if order else None
+                def _submit_if_remote(sp_str: str):
+                    if Path(sp_str).is_file():
+                        return None
+                    return dl_pool.submit(_download_tar_xet, self.danbooru_repo, sp_str, self.hf_token)
+
+                next_dl = _submit_if_remote(order[0]) if order else None
                 for idx, sp in enumerate(order):
                     if stop_ev.is_set():
                         break
-                    try:
-                        local_tar = next_dl.result()
-                    except Exception as e:
-                        print(f"[danbooru warn] Failed downloading {sp}: {e}", flush=True)
-                        if idx + 1 < len(order):
-                            next_dl = dl_pool.submit(_download_tar_xet, self.danbooru_repo, order[idx + 1], self.hf_token)
-                        continue
+                    is_local = Path(sp).is_file()
+                    if is_local:
+                        local_tar = sp
+                    else:
+                        try:
+                            local_tar = next_dl.result()
+                        except Exception as e:
+                            print(f"[danbooru warn] Failed downloading {sp}: {e}", flush=True)
+                            if idx + 1 < len(order):
+                                next_dl = _submit_if_remote(order[idx + 1])
+                            continue
                     if idx + 1 < len(order):
-                        next_dl = dl_pool.submit(_download_tar_xet, self.danbooru_repo, order[idx + 1], self.hf_token)
+                        next_dl = _submit_if_remote(order[idx + 1])
 
                     raw_chunk: list[tuple[bytes, str]] = []
                     chunk_sz = 64
@@ -1059,7 +1068,7 @@ class DanbooruShiftedCropLoader:
                     except Exception as e:
                         print(f"[danbooru warn] Error reading {sp}: {e}", flush=True)
                     finally:
-                        if not self.keep_tar_cache:
+                        if not is_local and not self.keep_tar_cache:
                             _cleanup_cached_tar(local_tar)
 
                 cycle += 1
@@ -1886,6 +1895,7 @@ def parse_args():
     p.add_argument("--num_shards", type=int, default=80, help="Number of Anima-gen shards starting at --start_shard (default 80 -> 120..199)")
     p.add_argument("--anima_tag", type=str, default="anima_generated", help="Tag added to all images from Anima-gen (set '' to disable)")
     p.add_argument("--danbooru_repo", type=str, default="nyanko-devs/danbooru2026", help="Real Danbooru2026 HF dataset repo (set '' to disable dual stream)")
+    p.add_argument("--danbooru_local_dir", type=str, default="", help="Optional local dir of pre-cached Danbooru .tar shards (e.g. /data/danbooru_cache_80)")
     p.add_argument("--danbooru_ratio", type=float, default=0.5, help="Fraction of each batch sampled from Danbooru2026 (0.5 = 50/50 mix with Anima-gen)")
     p.add_argument("--danbooru_start_shard", type=int, default=0, help="Inclusive start shard ID for Danbooru2026")
     p.add_argument("--danbooru_num_shards", type=int, default=0, help="Number of Danbooru2026 shards (0 = all original/data-*.tar shards)")
@@ -2115,14 +2125,27 @@ def main():
                 min_year=args.danbooru_min_year,
                 hf_token=hf_token,
             )
-            dan_shards = list_danbooru_shards(
-                danbooru_repo=args.danbooru_repo,
-                start_shard=args.danbooru_start_shard,
-                num_shards=args.danbooru_num_shards,
-                hf_token=hf_token,
-            )
+            if args.danbooru_local_dir and Path(args.danbooru_local_dir).is_dir():
+                all_local_dan = sorted(str(p) for p in Path(args.danbooru_local_dir).glob("*.tar") if p.is_file())
+                dan_shards = filter_shard_range(all_local_dan, args.danbooru_start_shard, args.danbooru_num_shards)
+                if not dan_shards:
+                    dan_shards = (
+                        all_local_dan[args.danbooru_start_shard : args.danbooru_start_shard + args.danbooru_num_shards]
+                        if args.danbooru_num_shards > 0
+                        else all_local_dan
+                    )
+                assert dan_shards, f"No .tar shards found in --danbooru_local_dir {args.danbooru_local_dir}!"
+                dan_src_label = args.danbooru_local_dir
+            else:
+                dan_shards = list_danbooru_shards(
+                    danbooru_repo=args.danbooru_repo,
+                    start_shard=args.danbooru_start_shard,
+                    num_shards=args.danbooru_num_shards,
+                    hf_token=hf_token,
+                )
+                dan_src_label = args.danbooru_repo
             print(
-                f"[danbooru] Streaming Shifted Square Crop from {args.danbooru_repo}: "
+                f"[danbooru] Streaming Shifted Square Crop from {dan_src_label}: "
                 f"{len(dan_shards)} shards | {len(danbooru_index):,} indexed posts (Anima tag format, no anima_generated)",
                 flush=True,
             )
