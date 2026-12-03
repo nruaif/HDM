@@ -1565,8 +1565,33 @@ def build_mup_optimizer(
     return torch.optim.AdamW(param_groups, lr=base_lr, betas=(0.9, 0.98), fused=use_cuda)
 
 
+def compute_loop_deep_supervision_loss(
+    preds: list[torch.Tensor],
+    target: torch.Tensor,
+    mode: str = "final_mean",
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Looped-DiT Deep Supervision (arXiv:2609.40305v1 Sec. 2.1, Eq. 3 & Table 4/7):
+      - `final_mean` (paper best): `L_N + mean(L_1 .. L_{N-1})` -> `(1/3, 1/3, 1/3, 1)` for N=4
+      - `exp`: `sum_{r=1..N} 2^(r-N) * L_r` -> `(1/8, 1/4, 1/2, 1)` for N=4
+      - `final_only`: `L_N`
+    Returns `(total_loss, l_first.detach(), l_final.detach())`.
+    """
+    losses = [F.mse_loss(p.float(), target) for p in preds]
+    n = len(losses)
+    if n == 1 or mode == "final_only":
+        return losses[-1], losses[0].detach(), losses[-1].detach()
+    if mode == "exp":
+        total = sum(losses[i] * (2.0 ** (i - (n - 1))) for i in range(n))
+    else:
+        # final_mean: weight 1.0 on final loop + 1/(N-1) on each intermediate loop
+        inter_mean = sum(losses[:-1]) / float(n - 1)
+        total = losses[-1] + inter_mean
+    return total, losses[0].detach(), losses[-1].detach()
+
+
 # ---------------------------------------------------------------------------
-# 4. OG Unshifted Euler CFG Validation (Square Grid + Multi-AR Crop Check)
+# 4. OG Unshifted Euler CFG Validation (Square Grid + Multi-AR + Loop Progression)
 # ---------------------------------------------------------------------------
 @torch.no_grad()
 def _euler_cfg_sample(
@@ -1580,6 +1605,7 @@ def _euler_cfg_sample(
     cfg_scale: float,
     tread_gamma2: float,
     amp_dtype: torch.dtype,
+    num_loops: int | None = None,
 ) -> torch.Tensor:
     device = z.device
     b = z.shape[0]
@@ -1590,10 +1616,12 @@ def _euler_cfg_sample(
         t = torch.full((b,), t_val, device=device, dtype=amp_dtype)
         with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
             cond = model(
-                x.to(amp_dtype), t, ctx=pos_emb, pos_map=pos_map, addon_info=log_ar, tread_rate=0.0
+                x.to(amp_dtype), t, ctx=pos_emb, pos_map=pos_map, addon_info=log_ar,
+                tread_rate=0.0, num_loops=num_loops, return_loop_preds=False,
             ).float()
             uncond = model(
-                x.to(amp_dtype), t, ctx=neg_emb, pos_map=pos_map, addon_info=log_ar, tread_rate=tread_gamma2
+                x.to(amp_dtype), t, ctx=neg_emb, pos_map=pos_map, addon_info=log_ar,
+                tread_rate=tread_gamma2, num_loops=num_loops, return_loop_preds=False,
             ).float()
         x = x - dt * (uncond + cfg_scale * (cond - uncond))
         t_val -= dt
@@ -1618,12 +1646,14 @@ def run_validation(
     cfg_scale: float = 3.5,
     tread_gamma2: float = 0.5,
     seed: int = 42,
-) -> tuple[Path, Path]:
+    num_loops: int = 1,
+) -> tuple[Path, Path, Path | None]:
     """
     OG unshifted uniform Euler validation:
-      1. `val_step_XXXXXX_grid.jpg`: `len(prompts)` samples @ `resolution x resolution` (4x3 grid).
-      2. `val_step_XXXXXX_ar_grid.jpg`: 4 aspect ratios (`512x768`, `768x512`, `512x512`, `672x512`)
-         confirming Shifted Square Crop uncropped arbitrary-AR generation.
+      1. `val_step_XXXXXX_grid.jpg`: `len(prompts)` samples @ `resolution x resolution` (at `num_loops`).
+      2. `val_step_XXXXXX_ar_grid.jpg`: 4 aspect ratios (`512x768`, `768x512`, `512x512`, `672x512`).
+      3. When `num_loops > 1`, `val_step_XXXXXX_loops_grid.jpg`: 4 prompts x `[Loop x1 .. Loop xN]`
+         from the exact same seed to visualize iterative latent refinement across loops!
     """
     model.eval()
     neg_prompts = [VAL_NEG_PROMPT] * len(prompts)
@@ -1640,7 +1670,10 @@ def run_validation(
     ar_sq = torch.zeros(len(prompts), device=device, dtype=amp_dtype)
     pos_sq = make_axial_pos_no_cache(lat_s // 2, lat_s // 2, device=device, dtype=amp_dtype)[None].expand(len(prompts), -1, -1)
 
-    z_out = _euler_cfg_sample(model, z, pos_emb, neg_emb, pos_sq, ar_sq, num_steps, cfg_scale, tread_gamma2, amp_dtype)
+    z_out = _euler_cfg_sample(
+        model, z, pos_emb, neg_emb, pos_sq, ar_sq, num_steps, cfg_scale, tread_gamma2, amp_dtype,
+        num_loops=num_loops,
+    )
 
     vae_was_cpu = next(vae.parameters()).device.type == "cpu"
     if vae_was_cpu:
@@ -1667,8 +1700,34 @@ def run_validation(
         z_gen = _euler_cfg_sample(
             model, z_ar, pos_emb[p_idx : p_idx + 1], neg_emb[p_idx : p_idx + 1],
             pm_ar, log_ar_t, num_steps, cfg_scale, tread_gamma2, amp_dtype,
+            num_loops=num_loops,
         )
         ar_imgs.append((f"{aw}x{ah}", decode_eq_sdxl(vae, z_gen, mean, std)[0]))
+
+    # Loop-progression comparison grid (Loop x1 .. Loop xN on 4 fixed prompts, same seed!)
+    loops_jpg: Path | None = None
+    if num_loops > 1:
+        n_lp = min(4, len(prompts))
+        loop_levels = list(range(1, num_loops + 1)) if num_loops <= 4 else [1, 2, max(3, num_loops // 2), num_loops]
+        cols_lp: list[list[Image.Image]] = []
+        for l_cnt in loop_levels:
+            if l_cnt == num_loops:
+                cols_lp.append(imgs[:n_lp])
+            else:
+                z_l = _euler_cfg_sample(
+                    model, z[:n_lp], pos_emb[:n_lp], neg_emb[:n_lp], pos_sq[:n_lp], ar_sq[:n_lp],
+                    num_steps, cfg_scale, tread_gamma2, amp_dtype, num_loops=l_cnt,
+                )
+                cols_lp.append(decode_eq_sdxl(vae, z_l, mean, std))
+        hdr_h = 28
+        lp_grid = Image.new("RGB", (resolution * len(loop_levels), hdr_h + resolution * n_lp), (18, 18, 22))
+        draw_lp = ImageDraw.Draw(lp_grid)
+        for c_i, l_cnt in enumerate(loop_levels):
+            draw_lp.text((c_i * resolution + 12, 7), f"Loop x{l_cnt}", fill=(240, 240, 245))
+            for r_i in range(n_lp):
+                lp_grid.paste(cols_lp[c_i][r_i], (c_i * resolution, hdr_h + r_i * resolution))
+        loops_jpg = out_dir / f"val_step_{step:06d}_loops_grid.jpg"
+        lp_grid.save(loops_jpg, "JPEG", quality=88, optimize=True)
 
     if vae_was_cpu:
         vae.to("cpu")
@@ -1687,9 +1746,10 @@ def run_validation(
     ar_jpg = out_dir / f"val_step_{step:06d}_ar_grid.jpg"
     ar_grid.save(ar_jpg, "JPEG", quality=88, optimize=True)
 
-    print(f"[val] Saved {len(imgs)} square samples -> {grid_jpg.name} & Multi-AR -> {ar_jpg.name}", flush=True)
+    lp_msg = f" & Loops -> {loops_jpg.name}" if loops_jpg is not None else ""
+    print(f"[val] Saved {len(imgs)} square samples (Loop x{num_loops}) -> {grid_jpg.name} & Multi-AR -> {ar_jpg.name}{lp_msg}", flush=True)
     model.train()
-    return grid_jpg, ar_jpg
+    return grid_jpg, ar_jpg, loops_jpg
 
 
 def load_val_prompts(prompts_file: str, num_prompts: int = 12) -> list[str]:
@@ -1773,6 +1833,13 @@ def parse_args():
     p.add_argument("--tread_rate", type=float, default=0.5)
     p.add_argument("--tread_grid_size", type=int, default=4)
 
+    # Looped-DiT (arXiv:2609.40305v1, Option 1: Auto-adapted Middle Decoder + XSA + Deep Supervision)
+    p.add_argument("--loop", type=int, default=1, help="Number of loops N for Looped-DiT middle decoder (1 = off, e.g. 3 or 4)")
+    p.add_argument("--loop_xsa", action="store_true", default=True, help="Enable parameter-free Exclusive Self-Attention (XSA) in looped blocks")
+    p.add_argument("--no_loop_xsa", dest="loop_xsa", action="store_false")
+    p.add_argument("--loop_xsa_warmup", type=int, default=500, help="Steps to linearly ramp XSA alpha 0->1 when continuing from non-looped ckpt (0 on resume)")
+    p.add_argument("--loop_loss_mode", type=str, default="final_mean", choices=["final_mean", "exp", "final_only"], help="Deep Supervision loop loss weighting (paper best: final_mean)")
+
     # Optimization & Runtime
     p.add_argument("--batch_size", type=int, default=16)
     p.add_argument("--grad_accum", type=int, default=1)
@@ -1840,7 +1907,10 @@ def main():
         vram_gb = 0.0
 
     if args.grad_ckpt == "auto":
-        grad_ckpt = False if vram_gb >= 22.0 else "half"
+        if args.loop > 1:
+            grad_ckpt = False if vram_gb >= 44.0 else "half"
+        else:
+            grad_ckpt = False if vram_gb >= 22.0 else "half"
     elif args.grad_ckpt == "true":
         grad_ckpt = True
     elif args.grad_ckpt == "half":
@@ -2024,6 +2094,25 @@ def main():
         model.dropout_ratio = args.tread_rate
         model.tread_grid_size = args.tread_grid_size
         print(f"[tread] dropout_ratio={model.dropout_ratio} | grid_size={model.tread_grid_size}x{model.tread_grid_size}", flush=True)
+
+    # Auto-adapt XUTBackBone to Looped-DiT Option 1 BEFORE torch.compile!
+    loop_n = max(1, int(args.loop))
+    loop_info = model.enable_looping(num_loops=loop_n, use_xsa=args.loop_xsa)
+    xsa_warmup_steps = 0 if (args.resume or loop_n <= 1 or not args.loop_xsa) else max(0, int(args.loop_xsa_warmup))
+    if loop_n > 1:
+        if xsa_warmup_steps > 0:
+            model.set_xsa_alpha(0.0)
+        else:
+            model.set_xsa_alpha(1.0)
+        print(
+            f"[loop] Looped-DiT Option 1 auto-adapted (depth={loop_info['depth']}): "
+            f"Pre A={loop_info['pre_blocks']} | Looped B=dec[{loop_info['loop_stages'][0]}:{loop_info['loop_stages'][1]}] "
+            f"({loop_info['loop_blocks']} blk, XSA={loop_info['xsa']}, warmup={xsa_warmup_steps}st) x {loop_n} | "
+            f"Post C={loop_info['post_blocks']} | Effective depth={loop_info['effective_depth']} | "
+            f"DeepSup={args.loop_loss_mode} (0 extra params!)",
+            flush=True,
+        )
+
     if args.compile and device.type == "cuda":
         act_budget = max(0.0, min(1.0, float(args.activation_memory_budget)))
         print(f"Compiling XUDiT blocks (dynamic=True, functorch.activation_memory_budget={act_budget})...", flush=True)
@@ -2056,7 +2145,7 @@ def main():
     def _do_val(step_idx: int, caption: str, extra_log: dict | None = None):
         nonlocal last_val_t
         with tok_lock:
-            g_path, ar_path = run_validation(
+            g_path, ar_path, lp_path = run_validation(
                 model,
                 text_encoder,
                 tokenizer,
@@ -2073,6 +2162,7 @@ def main():
                 cfg_scale=args.val_cfg,
                 tread_gamma2=args.val_tread_gamma2,
                 seed=args.seed,
+                num_loops=loop_n,
             )
         if wb is not None:
             import wandb
@@ -2080,6 +2170,8 @@ def main():
                 "val/grid": wandb.Image(str(g_path), caption=caption),
                 "val/ar_grid": wandb.Image(str(ar_path), caption=f"{caption} (Multi-AR)"),
             }
+            if lp_path is not None:
+                payload["val/loops_grid"] = wandb.Image(str(lp_path), caption=f"{caption} (Loop x1..x{loop_n})")
             if extra_log:
                 payload.update(extra_log)
             wb.log(payload, step=step_idx)
@@ -2115,6 +2207,9 @@ def main():
                     "mmdit_layers": args.mmdit_layers,
                     "mmdit_separate_attn": args.mmdit_separate_attn,
                     "te_layers": te_layers,
+                    "loop": loop_n,
+                    "loop_xsa": bool(args.loop_xsa and loop_n > 1),
+                    "loop_loss_mode": args.loop_loss_mode,
                 },
                 indent=2,
             ),
@@ -2198,6 +2293,9 @@ def main():
     micro_idx = 0
     zero_gpu = torch.zeros((), device=device, dtype=torch.float32)
     acc_loss = zero_gpu.clone()
+    acc_l1 = zero_gpu.clone()
+    acc_ln = zero_gpu.clone()
+    use_deep_sup = (loop_n > 1 and args.loop_loss_mode != "final_only")
     t_window = time.time()
     imgs_window = 0
     wait_ms_ema = 0.0
@@ -2213,7 +2311,8 @@ def main():
         last_epoch = epoch
         raw_iter = data_store.iter_epoch_batches(args.batch_size, epoch_seed=args.seed + epoch * 1009)
         prefetched = _async_tokenize_prefetch(raw_iter, max_prefetch=6)
-        pbar = tqdm(desc=f"HDM v2 Crop Ep {epoch}/{args.epochs}", dynamic_ncols=True)
+        pbar_desc = f"HDM v2 Loop×{loop_n} Ep {epoch}/{args.epochs}" if loop_n > 1 else f"HDM v2 Crop Ep {epoch}/{args.epochs}"
+        pbar = tqdm(desc=pbar_desc, dynamic_ncols=True)
 
         it = iter(prefetched)
         while True:
@@ -2224,6 +2323,9 @@ def main():
                 break
             wait_ms = (time.perf_counter() - t_wait0) * 1000.0
             wait_ms_ema = 0.9 * wait_ms_ema + 0.1 * wait_ms
+
+            if xsa_warmup_steps > 0 and global_step <= xsa_warmup_steps:
+                model.set_xsa_alpha(min(1.0, float(global_step) / float(xsa_warmup_steps)))
 
             b = batch_data.shape[0]
             if use_preencoded:
@@ -2241,7 +2343,7 @@ def main():
             pos_gpu = pos_b.to(device=device, dtype=amp_dtype, non_blocking=True)
             ar_gpu = ar_b.to(device=device, dtype=amp_dtype, non_blocking=True)
 
-            # OG unshifted Logit-Normal(0, 1) Rectified Flow
+            # OG unshifted Logit-Normal(0, 1) Rectified Flow (+ Deep Supervision when --loop > 1)
             noise = torch.randn_like(latents, dtype=torch.float32)
             t = torch.sigmoid(torch.randn(b, 1, 1, 1, device=device))
             noisy = t * noise + (1.0 - t) * latents
@@ -2254,12 +2356,22 @@ def main():
                     ctx=ctx,
                     pos_map=pos_gpu,
                     addon_info=ar_gpu,
+                    num_loops=loop_n,
+                    return_loop_preds=use_deep_sup,
                 )
 
-            fm_loss = F.mse_loss(pred.float(), target)
+            if use_deep_sup:
+                fm_loss, l1_det, ln_det = compute_loop_deep_supervision_loss(pred, target, mode=args.loop_loss_mode)
+            else:
+                fm_loss = F.mse_loss(pred.float(), target)
+                l1_det = fm_loss.detach()
+                ln_det = fm_loss.detach()
+
             scale_loss = 1.0 / float(args.grad_accum)
             scaler.scale(fm_loss * scale_loss).backward()
             acc_loss = acc_loss + fm_loss.detach() * scale_loss
+            acc_l1 = acc_l1 + l1_det * scale_loss
+            acc_ln = acc_ln + ln_det * scale_loss
             imgs_window += b
             micro_idx += 1
 
@@ -2278,32 +2390,51 @@ def main():
 
             if global_step % args.log_every == 0 or global_step == 1:
                 l_val = float(acc_loss.item())
-                ema_loss = l_val if ema_loss is None else 0.98 * ema_loss + 0.02 * l_val
+                l1_val = float(acc_l1.item())
+                ln_val = float(acc_ln.item())
+                # Track EMA on final-loop FM MSE (`ln_val`) so loss scale stays 1:1 comparable with --loop 1!
+                ema_loss = ln_val if ema_loss is None else 0.98 * ema_loss + 0.02 * ln_val
                 dt = max(time.time() - t_window, 1e-6)
                 ips = imgs_window / dt
                 t_window = time.time()
                 imgs_window = 0
 
-                pbar.set_postfix(
-                    step=global_step,
-                    fm=f"{l_val:.4f}",
-                    ema=f"{ema_loss:.4f}",
-                    ips=f"{ips:.1f}",
-                    wait=f"{wait_ms_ema:.0f}ms",
-                )
-                if wb is not None:
-                    wb.log(
-                        {
-                            "train/loss": l_val,
-                            "train/ema_loss": ema_loss,
-                            "train/img_per_sec": ips,
-                            "train/data_wait_ms": wait_ms_ema,
-                            "train/epoch": epoch,
-                        },
+                if loop_n > 1:
+                    pbar.set_postfix(
                         step=global_step,
+                        l1=f"{l1_val:.4f}",
+                        lN=f"{ln_val:.4f}",
+                        ema=f"{ema_loss:.4f}",
+                        ips=f"{ips:.1f}",
+                        wait=f"{wait_ms_ema:.0f}ms",
                     )
+                else:
+                    pbar.set_postfix(
+                        step=global_step,
+                        fm=f"{l_val:.4f}",
+                        ema=f"{ema_loss:.4f}",
+                        ips=f"{ips:.1f}",
+                        wait=f"{wait_ms_ema:.0f}ms",
+                    )
+                if wb is not None:
+                    log_dict = {
+                        "train/loss": l_val,
+                        "train/fm_final": ln_val,
+                        "train/ema_loss": ema_loss,
+                        "train/img_per_sec": ips,
+                        "train/data_wait_ms": wait_ms_ema,
+                        "train/epoch": epoch,
+                    }
+                    if loop_n > 1:
+                        log_dict["train/fm_loop1"] = l1_val
+                        log_dict["train/loop_gain"] = l1_val - ln_val
+                        if xsa_warmup_steps > 0:
+                            log_dict["train/xsa_alpha"] = min(1.0, float(global_step) / float(xsa_warmup_steps))
+                    wb.log(log_dict, step=global_step)
 
             acc_loss.zero_()
+            acc_l1.zero_()
+            acc_ln.zero_()
 
             now = time.time()
             due_val_step = args.val_every > 0 and (global_step % args.val_every == 0)

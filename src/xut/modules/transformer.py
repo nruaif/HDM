@@ -3,7 +3,7 @@ import torch
 import torch.nn as nn
 
 from .layers import SwiGLU
-from .attention import SelfAttention, CrossAttention
+from .attention import SelfAttention, CrossAttention, apply_xsa
 from .norm import RMSNorm
 from .adaln import AdaLN
 
@@ -234,6 +234,8 @@ class MMDiTBlock(nn.Module):
                 v = v.transpose(1, 2)
         attn_mask = self._prep_mask(mask, q, b, h, n_txt, n_txt)
         attn = self.attn.attn(q, k, v, attn_mask)
+        if self.attn.use_xsa:
+            attn = apply_xsa(attn, v, self.attn.xsa_alpha)
         if not self.attn.xformers:
             attn = attn.transpose(1, 2)
         return self.attn_txt_out(attn.reshape(b, n_txt, h * self.attn.head_dim))
@@ -268,6 +270,8 @@ class MMDiTBlock(nn.Module):
 
         attn_mask = self._prep_mask(mask, q, b, h, n, n)
         attn = self.attn.attn(q, k, v, attn_mask)
+        if self.attn.use_xsa:
+            attn = apply_xsa(attn, v, self.attn.xsa_alpha)
         if not self.attn.xformers:
             attn = attn.transpose(1, 2)
         attn = attn.reshape(b, n, h * self.attn.head_dim)

@@ -41,8 +41,19 @@ if env.USE_VANILLA:
         return attn.transpose(1, 2).contiguous()
 
 
+def apply_xsa(attn: torch.Tensor, v: torch.Tensor, alpha: torch.Tensor) -> torch.Tensor:
+    """
+    Exclusive Self-Attention (Looped-DiT arXiv:2609.40305v1 Eq. 5 & 14-18):
+    Projects each head's attention output onto the subspace orthogonal to the token's own
+    value vector (`z = o - alpha * <o, v_hat> v_hat`). Parameter-free & FlashAttn-2 compatible.
+    """
+    v_hat = F.normalize(v.float(), dim=-1, eps=1e-6)
+    proj = (attn.float() * v_hat).sum(dim=-1, keepdim=True) * v_hat
+    return attn - (alpha * proj).to(attn.dtype)
+
+
 class SelfAttention(nn.Module):
-    def __init__(self, dim, n_heads=8, head_dim=-1, pos_dim=2):
+    def __init__(self, dim, n_heads=8, head_dim=-1, pos_dim=2, use_xsa=False):
         super().__init__()
         self.dim = dim
         self.n_heads = n_heads
@@ -57,6 +68,9 @@ class SelfAttention(nn.Module):
         self.rope = AxialRoPE(self.head_dim, self.n_heads, pos_dim)
         self.attn = memory_efficient_attention or F.scaled_dot_product_attention
         self.xformers = memory_efficient_attention is not None
+        self.use_xsa = bool(use_xsa)
+        # Non-persistent 0-D buffer: preserves 1:1 strict state_dict parity AND avoids torch.compile recompiles
+        self.register_buffer("xsa_alpha", torch.tensor(1.0, dtype=torch.float32), persistent=False)
 
     def forward(self, x, pos_map=None, mask=None):
         b, n, _, h = *x.shape, self.n_heads
@@ -94,6 +108,8 @@ class SelfAttention(nn.Module):
                 mask = mask.to(q).expand(b, h, n, n)
 
         attn = self.attn(q, k, v, mask)
+        if self.use_xsa:
+            attn = apply_xsa(attn, v, self.xsa_alpha)
         if not self.xformers:
             attn = attn.transpose(1, 2)
         attn = attn.reshape(b, n, h * self.head_dim)

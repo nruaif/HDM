@@ -249,84 +249,91 @@ class XUTBackBone(nn.Module):
             self._dec_is_mmdit.append(flags)
 
         self.grad_ckpt = False
+        self.loop_dec_start = 0
+        self.loop_dec_end = 0
+        self.num_loops = 1
+        self.enc_total_blocks = sum(len(b) for b in self.enc_blocks)
 
-    def init_weight(self):
-        for param in self.parameters():
-            if param.ndim == 1:
-                nn.init.normal_(param, mean=0.0, std=(1 / param.size(0)) ** 0.5)
-            elif param.ndim == 2:
-                fan_in = param.size(1)
-                nn.init.normal_(param, mean=0.0, std=(1 / fan_in) ** 0.5)
-            elif param.ndim >= 3:
-                fan_out, *fan_ins = param.shape
-                # cumprod
-                fan_in = 1
-                for f in fan_ins:
-                    fan_in *= f
-                nn.init.normal_(param, mean=0.0, std=(1 / fan_in) ** 0.5)
+    def configure_middle_dec_looping(self, num_loops: int = 1, use_xsa: bool = True) -> dict:
+        """
+        Auto-adapt any XUTBackBone depth to Looped-DiT Option 1 (`middle_dec` [Pre A, Looped B, Post C]):
+          - Pre A:  all `enc_blocks` (plus `prev_tread_trns` in XUDiT) -> immutable `enc_out` anchor
+          - Loop B: `dec_blocks[0 : max(1, depth // 2)]`, repeated `num_loops` times with XSA enabled
+          - Post C: `dec_blocks[max(1, depth // 2) : depth]` (plus `post_tread_trns` in XUDiT), standard attn
+        """
+        depth = len(self.dec_blocks)
+        num_loops = max(1, int(num_loops))
+        self.num_loops = num_loops
+        if num_loops <= 1:
+            self.loop_dec_start = 0
+            self.loop_dec_end = 0
+            for stage in self.dec_blocks:
+                for blk in stage:
+                    if hasattr(blk, "attn") and hasattr(blk.attn, "use_xsa"):
+                        blk.attn.use_xsa = False
+            return {
+                "depth": depth,
+                "num_loops": 1,
+                "loop_stages": (0, 0),
+                "loop_blocks": 0,
+                "post_dec_blocks": sum(len(b) for b in self.dec_blocks),
+                "xsa": False,
+            }
 
-    def forward(
+        loop_start = 0
+        loop_end = max(1, depth // 2)
+        self.loop_dec_start = loop_start
+        self.loop_dec_end = loop_end
+
+        loop_blocks = 0
+        post_dec_blocks = 0
+        for s_idx, stage in enumerate(self.dec_blocks):
+            in_loop = loop_start <= s_idx < loop_end
+            if in_loop:
+                loop_blocks += len(stage)
+            else:
+                post_dec_blocks += len(stage)
+            for blk in stage:
+                if hasattr(blk, "attn") and hasattr(blk.attn, "use_xsa"):
+                    blk.attn.use_xsa = bool(use_xsa and in_loop)
+
+        return {
+            "depth": depth,
+            "num_loops": num_loops,
+            "loop_stages": (loop_start, loop_end),
+            "loop_blocks": loop_blocks,
+            "post_dec_blocks": post_dec_blocks,
+            "xsa": bool(use_xsa),
+        }
+
+    def set_xsa_alpha(self, alpha: float):
+        val = float(alpha)
+        for stage in self.dec_blocks:
+            for blk in stage:
+                raw_blk = getattr(blk, "_orig_mod", blk)
+                attn = getattr(raw_blk, "attn", None)
+                if attn is not None and hasattr(attn, "xsa_alpha"):
+                    attn.xsa_alpha.fill_(val)
+
+    def _run_dec_stage_range(
         self,
         x,
-        ctx=None,
-        x_mask=None,
-        ctx_mask=None,
-        pos_map=None,
-        y=None,
-        shared_adaln=None,
-        return_enc_out=False,
-        ple_state=None,
-        txt_len: int = 0,
+        self_ctx,
+        ctx,
+        pos_map,
+        y,
+        x_mask,
+        ctx_mask,
+        shared_adaln,
+        ple_state,
+        txt_len: int,
+        start_stage: int,
+        end_stage: int,
+        b_counter_start: int,
     ):
-        if pos_map is not None:
-            assert pos_map.size(1) == x.size(1)
-
-        self_ctx = []
-        b_counter = 0
-        for s_idx, blocks in enumerate(self.enc_blocks):
-            for b_idx, block in enumerate(blocks):
-                if ple_state is not None:
-                    x = _inject_ple(x, ple_state, b_counter)
-                do_ckpt = (self.grad_ckpt is True) or (self.grad_ckpt == "half" and b_counter % 2 == 0)
-                is_mm = self._enc_is_mmdit[s_idx][b_idx]
-                b_counter += 1
-                if do_ckpt:
-                    if is_mm:
-                        x = checkpoint(
-                            block,
-                            x,
-                            ctx,
-                            pos_map,
-                            None,
-                            y,
-                            x_mask,
-                            ctx_mask,
-                            shared_adaln,
-                            txt_len,
-                            use_reentrant=False,
-                        )
-                    else:
-                        x = checkpoint(
-                            block,
-                            x,
-                            ctx,
-                            pos_map,
-                            None,
-                            y,
-                            x_mask,
-                            ctx_mask,
-                            shared_adaln,
-                            use_reentrant=False,
-                        )
-                else:
-                    if is_mm:
-                        x = block(x, ctx, pos_map, None, y, x_mask, ctx_mask, shared_adaln, txt_len)
-                    else:
-                        x = block(x, ctx, pos_map, None, y, x_mask, ctx_mask, shared_adaln)
-            self_ctx.append(x)
-        enc_out = x
-
-        for s_idx, blocks in enumerate(self.dec_blocks):
+        b_counter = b_counter_start
+        for s_idx in range(start_stage, end_stage):
+            blocks = self.dec_blocks[s_idx]
             first_block = blocks[0]
             if ple_state is not None:
                 x = _inject_ple(x, ple_state, b_counter)
@@ -429,6 +436,129 @@ class XUTBackBone(nn.Module):
                             ctx_mask,
                             shared_adaln,
                         )
+        return x, b_counter
+
+    def init_weight(self):
+        for param in self.parameters():
+            if param.ndim == 1:
+                nn.init.normal_(param, mean=0.0, std=(1 / param.size(0)) ** 0.5)
+            elif param.ndim == 2:
+                fan_in = param.size(1)
+                nn.init.normal_(param, mean=0.0, std=(1 / fan_in) ** 0.5)
+            elif param.ndim >= 3:
+                fan_out, *fan_ins = param.shape
+                # cumprod
+                fan_in = 1
+                for f in fan_ins:
+                    fan_in *= f
+                nn.init.normal_(param, mean=0.0, std=(1 / fan_in) ** 0.5)
+
+    def forward(
+        self,
+        x,
+        ctx=None,
+        x_mask=None,
+        ctx_mask=None,
+        pos_map=None,
+        y=None,
+        shared_adaln=None,
+        return_enc_out=False,
+        ple_state=None,
+        txt_len: int = 0,
+        num_loops: int | None = None,
+        return_loop_states: bool = False,
+    ):
+        if pos_map is not None:
+            assert pos_map.size(1) == x.size(1)
+
+        self_ctx = []
+        b_counter = 0
+        for s_idx, blocks in enumerate(self.enc_blocks):
+            for b_idx, block in enumerate(blocks):
+                if ple_state is not None:
+                    x = _inject_ple(x, ple_state, b_counter)
+                do_ckpt = (self.grad_ckpt is True) or (self.grad_ckpt == "half" and b_counter % 2 == 0)
+                is_mm = self._enc_is_mmdit[s_idx][b_idx]
+                b_counter += 1
+                if do_ckpt:
+                    if is_mm:
+                        x = checkpoint(
+                            block,
+                            x,
+                            ctx,
+                            pos_map,
+                            None,
+                            y,
+                            x_mask,
+                            ctx_mask,
+                            shared_adaln,
+                            txt_len,
+                            use_reentrant=False,
+                        )
+                    else:
+                        x = checkpoint(
+                            block,
+                            x,
+                            ctx,
+                            pos_map,
+                            None,
+                            y,
+                            x_mask,
+                            ctx_mask,
+                            shared_adaln,
+                            use_reentrant=False,
+                        )
+                else:
+                    if is_mm:
+                        x = block(x, ctx, pos_map, None, y, x_mask, ctx_mask, shared_adaln, txt_len)
+                    else:
+                        x = block(x, ctx, pos_map, None, y, x_mask, ctx_mask, shared_adaln)
+            self_ctx.append(x)
+        enc_out = x
+
+        depth = len(self.dec_blocks)
+        n_loops = self.num_loops if num_loops is None else max(1, int(num_loops))
+        if self.loop_dec_end > self.loop_dec_start and (n_loops > 1 or return_loop_states):
+            if self.loop_dec_start > 0:
+                x, b_counter = self._run_dec_stage_range(
+                    x, self_ctx, ctx, pos_map, y, x_mask, ctx_mask, shared_adaln,
+                    ple_state, txt_len, 0, self.loop_dec_start, b_counter,
+                )
+            b_loop_start = b_counter
+            loop_h: list[torch.Tensor] = []
+            for _ in range(n_loops):
+                x, b_after_loop = self._run_dec_stage_range(
+                    x, self_ctx, ctx, pos_map, y, x_mask, ctx_mask, shared_adaln,
+                    ple_state, txt_len, self.loop_dec_start, self.loop_dec_end, b_loop_start,
+                )
+                if return_loop_states:
+                    loop_h.append(x)
+
+            if return_loop_states:
+                outs = []
+                for h_r in loop_h:
+                    if self.loop_dec_end < depth:
+                        o_r, _ = self._run_dec_stage_range(
+                            h_r, self_ctx, ctx, pos_map, y, x_mask, ctx_mask, shared_adaln,
+                            ple_state, txt_len, self.loop_dec_end, depth, b_after_loop,
+                        )
+                    else:
+                        o_r = h_r
+                    outs.append(o_r)
+                if return_enc_out:
+                    return outs, enc_out
+                return outs
+
+            if self.loop_dec_end < depth:
+                x, _ = self._run_dec_stage_range(
+                    x, self_ctx, ctx, pos_map, y, x_mask, ctx_mask, shared_adaln,
+                    ple_state, txt_len, self.loop_dec_end, depth, b_after_loop,
+                )
+        else:
+            x, _ = self._run_dec_stage_range(
+                x, self_ctx, ctx, pos_map, y, x_mask, ctx_mask, shared_adaln,
+                ple_state, txt_len, 0, depth, b_counter,
+            )
 
         if return_enc_out:
             return x, enc_out
@@ -584,6 +714,7 @@ class XUDiT(nn.Module):
         self.ctx_dim = ctx_dim
         self.ctx_size = ctx_size
         self.grad_ckpt = False
+        self.num_loops = 1
 
         self.num_prev_tread_layers = len(self.prev_tread_trns.blocks) if self.use_tread else 0
         self.num_backbone_layers = sum(len(b) for b in self.backbone.enc_blocks) + sum(
@@ -635,6 +766,25 @@ class XUDiT(nn.Module):
         if self.use_tread:
             self.prev_tread_trns.grad_ckpt = grad_ckpt
             self.post_tread_trns.grad_ckpt = grad_ckpt
+
+    def enable_looping(self, num_loops: int = 1, use_xsa: bool = True) -> dict:
+        """
+        Auto-adapt XUDiT backbone to Looped-DiT Option 1 (`middle_dec` [Pre A, Looped B, Post C])
+        with parameter-free Exclusive Self-Attention (XSA) inside Looped B. Call before `compile_blocks`.
+        """
+        info = self.backbone.configure_middle_dec_looping(num_loops=num_loops, use_xsa=use_xsa)
+        self.num_loops = info["num_loops"]
+        pre_blocks = self.num_prev_tread_layers + self.backbone.enc_total_blocks
+        post_blocks = info["post_dec_blocks"] + self.num_post_tread_layers
+        eff_depth = pre_blocks + info["loop_blocks"] * self.num_loops + post_blocks if self.num_loops > 1 else self.total_transformer_layers
+        info["pre_blocks"] = pre_blocks
+        info["post_blocks"] = post_blocks
+        info["effective_depth"] = eff_depth
+        return info
+
+    def set_xsa_alpha(self, alpha: float):
+        """Smoothly scale XSA modulation strength (0.0 = off, 1.0 = full XSA; zero compile recompiles)."""
+        self.backbone.set_xsa_alpha(alpha)
 
     def compile_blocks(
         self,
@@ -734,6 +884,8 @@ class XUDiT(nn.Module):
         tread_rate=None,
         return_enc_out=False,
         tag_ids=None,
+        num_loops=None,
+        return_loop_preds=False,
     ):
         n, c, h, w = x.size()
         t = t.reshape(n, -1)
@@ -892,6 +1044,7 @@ class XUDiT(nn.Module):
                 did_tread = True
             else:
                 did_tread = False
+        want_loop_preds = bool(return_loop_preds and self.backbone.loop_dec_end > self.backbone.loop_dec_start)
         backbone_out = self.backbone(
             x,
             ctx=ctx,
@@ -902,34 +1055,43 @@ class XUDiT(nn.Module):
             return_enc_out=return_enc_out,
             ple_state=ple_state_bb,
             txt_len=txt_len,
+            num_loops=num_loops,
+            return_loop_states=want_loop_preds,
         )
         if return_enc_out:
             backbone_out, enc_out = backbone_out
-        if self.use_tread:
-            if did_tread:
-                d = backbone_out.size(2)
-                out = torch.empty(
-                    n, full_length, d, device=backbone_out.device, dtype=backbone_out.dtype
+
+        post_pos_map = raw_pos_map if (self.use_tread and did_tread) else pos_map
+
+        def _decode_post(bb_tensor):
+            if self.use_tread:
+                if did_tread:
+                    d_feat = bb_tensor.size(2)
+                    out_t = torch.empty(
+                        n, full_length, d_feat, device=bb_tensor.device, dtype=bb_tensor.dtype
+                    )
+                    out_t.scatter_(1, drop_img.unsqueeze(-1).expand(-1, -1, d_feat), dropped_part.to(out_t.dtype))
+                    out_t.scatter_(1, keep_idx.unsqueeze(-1).expand(-1, -1, d_feat), bb_tensor)
+                else:
+                    out_t = bb_tensor
+                out_t = self.post_tread_trns(
+                    out_t,
+                    ctx=ctx,
+                    x_mask=full_x_mask,
+                    pos_map=post_pos_map,
+                    y=t_emb,
+                    shared_adaln=shared_adaln_state,
+                    ple_state=ple_state_post,
+                    txt_len=txt_len,
                 )
-                out.scatter_(1, drop_img.unsqueeze(-1).expand(-1, -1, d), dropped_part.to(out.dtype))
-                out.scatter_(1, keep_idx.unsqueeze(-1).expand(-1, -1, d), backbone_out)
-                pos_map = raw_pos_map
             else:
-                out = backbone_out
-            out = self.post_tread_trns(
-                out,
-                ctx=ctx,
-                x_mask=full_x_mask,
-                pos_map=pos_map,
-                y=t_emb,
-                shared_adaln=shared_adaln_state,
-                ple_state=ple_state_post,
-                txt_len=txt_len,
-            )
+                out_t = bb_tensor
+            return self.out_patch(out_t[:, :length], h, w)
+
+        if want_loop_preds:
+            out = [_decode_post(bo) for bo in backbone_out]
         else:
-            out = backbone_out
-        out = out[:, :length]
-        out = self.out_patch(out, h, w)
+            out = _decode_post(backbone_out)
 
         if return_enc_out:
             ret_len = xt_selection_length if (self.use_tread and did_tread) else length
