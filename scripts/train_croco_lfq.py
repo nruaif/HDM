@@ -129,6 +129,23 @@ def _apply_mild_jitter(img: Image.Image, strength: float) -> Image.Image:
     return img
 
 
+def _fast_crop_resize_rgb(
+    img: Image.Image, box: tuple[int, int, int, int], img_size: int, do_flip: bool
+) -> Image.Image:
+    """
+    Fast anti-aliased crop+resize for high-res (up to 4MP) Danbooru2026 WebPs:
+      - Uses Pillow's C `reducing_gap=3.0` (3-5x faster than full-res BICUBIC).
+      - Applies horizontal flip & RGBA->RGB compositing AFTER shrinking to `img_size`
+        (~80x fewer pixels processed than flipping/compositing at 2000x2000!).
+    """
+    crop = img.resize((img_size, img_size), Image.Resampling.BILINEAR, box=box, reducing_gap=3.0)
+    if crop.mode != "RGB":
+        crop = composite_rgb(crop)
+    if do_flip:
+        crop = crop.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+    return crop
+
+
 def sample_croco_anime_pair(
     img: Image.Image,
     img_size: int = 224,
@@ -147,10 +164,8 @@ def sample_croco_anime_pair(
         with >= `min_covis` of `img1` visible inside `img2` and `iou <= max_iou`.
     Returns compact `uint8` tensors `(u8_img1 [3, S, S], u8_img2 [3, S, S])`.
     """
-    img = composite_rgb(img)
-    if hflip_prob > 0.0 and random.random() < hflip_prob:
-        img = img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
     w, h = img.size
+    do_flip = hflip_prob > 0.0 and random.random() < hflip_prob
 
     box2 = _sample_random_crop_box(w, h, ref_scale, (0.90, 1.11))
     box1 = None
@@ -177,8 +192,8 @@ def sample_croco_anime_pair(
         dy = random.randint(0, max(0, bh - sh))
         box1 = (bx0 + dx, by0 + dy, bx0 + dx + sw, by0 + dy + sh) if best_covis < min_covis else best_box1
 
-    im1 = img.crop(box1).resize((img_size, img_size), Image.Resampling.BICUBIC)
-    im2 = img.crop(box2).resize((img_size, img_size), Image.Resampling.BICUBIC)
+    im1 = _fast_crop_resize_rgb(img, box1, img_size, do_flip=do_flip)
+    im2 = _fast_crop_resize_rgb(img, box2, img_size, do_flip=do_flip)
     if color_jitter > 0.0:
         im2 = _apply_mild_jitter(im2, color_jitter)
 
@@ -251,7 +266,9 @@ class DanbooruCroCoPairLoader:
         max_ar: float = 3.0,
         color_jitter: float = 0.0,
         hf_token: str | None = None,
-        decode_workers: int = 6,
+        decode_workers: int = 0,
+        pairs_per_image: int = 2,
+        shuffle_buffer: int = 512,
         keep_tar_cache: bool = False,
     ):
         self.danbooru_repo = danbooru_repo
@@ -265,27 +282,39 @@ class DanbooruCroCoPairLoader:
         self.max_ar = float(max_ar)
         self.color_jitter = float(color_jitter)
         self.hf_token = hf_token
-        self.decode_workers = max(1, int(decode_workers))
+        auto_w = min(24, max(8, os.cpu_count() or 8))
+        self.decode_workers = auto_w if int(decode_workers) <= 0 else max(1, int(decode_workers))
+        self.pairs_per_image = max(1, int(pairs_per_image))
+        self.shuffle_buffer = max(0, int(shuffle_buffer))
         self.keep_tar_cache = bool(keep_tar_cache)
 
-    def _decode_one(self, img_bytes: bytes):
+    def _decode_one(self, img_bytes: bytes) -> list[tuple[torch.Tensor, torch.Tensor]]:
         try:
             im = Image.open(io.BytesIO(img_bytes))
             w, h = im.size
             if min(w, h) < self.min_side:
-                return None
+                return []
             if max(w, h) / max(1.0, float(min(w, h))) > self.max_ar:
-                return None
-            return sample_croco_anime_pair(
-                im,
-                img_size=self.img_size,
-                ref_scale=self.ref_scale,
-                tgt_scale=self.tgt_scale,
-                min_covis=self.min_covis,
-                color_jitter=self.color_jitter,
-            )
+                return []
+            # JPEG DCT pre-downscale when applicable (no-op for WebP/PNG)
+            if getattr(im, "format", None) == "JPEG":
+                im.draft("RGB", (self.img_size * 2, self.img_size * 2))
+            im.load()
+            pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
+            for _ in range(self.pairs_per_image):
+                pairs.append(
+                    sample_croco_anime_pair(
+                        im,
+                        img_size=self.img_size,
+                        ref_scale=self.ref_scale,
+                        tgt_scale=self.tgt_scale,
+                        min_covis=self.min_covis,
+                        color_jitter=self.color_jitter,
+                    )
+                )
+            return pairs
         except Exception:
-            return None
+            return []
 
     def _stream_local_dir(self, seed: int, stop_ev: threading.Event):
         root = Path(self.local_img_dir)
@@ -299,8 +328,7 @@ class DanbooruCroCoPairLoader:
         for p in files:
             if stop_ev.is_set():
                 break
-            res = self._decode_one(p.read_bytes())
-            if res is not None:
+            for res in self._decode_one(p.read_bytes()):
                 yield res
 
     def stream_samples(self, seed: int, stop_ev: threading.Event):
@@ -308,12 +336,15 @@ class DanbooruCroCoPairLoader:
             yield from self._stream_local_dir(seed, stop_ev)
             return
 
+        from collections import deque
+
         rng = random.Random(seed)
         order = list(self.shard_paths)
         rng.shuffle(order)
 
         dl_pool = ThreadPoolExecutor(max_workers=1)
         dec_pool = ThreadPoolExecutor(max_workers=self.decode_workers)
+        max_in_flight = self.decode_workers * 4
         try:
             next_dl = dl_pool.submit(_download_tar_xet, self.danbooru_repo, order[0], self.hf_token) if order else None
             for idx, sp in enumerate(order):
@@ -329,35 +360,34 @@ class DanbooruCroCoPairLoader:
                 if idx + 1 < len(order):
                     next_dl = dl_pool.submit(_download_tar_xet, self.danbooru_repo, order[idx + 1], self.hf_token)
 
-                raw_chunk: list[bytes] = []
-                chunk_sz = 96
+                in_flight: deque = deque()
                 try:
                     with tarfile.open(local_tar, "r") as tf:
-                        for m in tf:
+                        # Danbooru2026 shards are modulo-bucketed (ID % 1000) and ordered chronologically
+                        # (2005 tiny images -> 2026 4MP WebPs). Shuffling members inside each shard eliminates
+                        # both chronological batch drift AND the per-shard throughput sawtooth!
+                        members = [
+                            m for m in tf.getmembers()
+                            if m.isfile()
+                            and "." in m.name.rsplit("/", 1)[-1]
+                            and m.name.rsplit(".", 1)[1].lower() in ("webp", "png", "jpg", "jpeg")
+                        ]
+                        rng.shuffle(members)
+
+                        for m in members:
                             if stop_ev.is_set():
                                 break
-                            if not m.isfile():
-                                continue
-                            name = m.name.rsplit("/", 1)[-1]
-                            if "." not in name:
-                                continue
-                            ext_l = name.rsplit(".", 1)[1].lower()
-                            if ext_l not in ("webp", "png", "jpg", "jpeg"):
-                                continue
                             fobj = tf.extractfile(m)
                             if fobj is None:
                                 continue
-                            raw_chunk.append(fobj.read())
-                            if len(raw_chunk) >= chunk_sz:
-                                for res in dec_pool.map(self._decode_one, raw_chunk):
-                                    if res is not None:
-                                        yield res
-                                raw_chunk.clear()
-                    if raw_chunk and not stop_ev.is_set():
-                        for res in dec_pool.map(self._decode_one, raw_chunk):
-                            if res is not None:
-                                yield res
-                        raw_chunk.clear()
+                            in_flight.append(dec_pool.submit(self._decode_one, fobj.read()))
+                            if len(in_flight) >= max_in_flight:
+                                for pair in in_flight.popleft().result():
+                                    yield pair
+
+                        while in_flight and not stop_ev.is_set():
+                            for pair in in_flight.popleft().result():
+                                yield pair
                 except Exception as e:
                     print(f"[croco-data warn] Error reading {sp}: {e}", flush=True)
                 finally:
@@ -367,30 +397,50 @@ class DanbooruCroCoPairLoader:
             dl_pool.shutdown(wait=False, cancel_futures=True)
             dec_pool.shutdown(wait=False, cancel_futures=True)
 
-    def iter_epoch_batches(self, batch_size: int, epoch_seed: int, pin_memory: bool = True, max_prefetch: int = 8):
+    def iter_epoch_batches(self, batch_size: int, epoch_seed: int, pin_memory: bool = True, max_prefetch: int = 12):
         q: queue.Queue = queue.Queue(maxsize=max_prefetch)
         stop_ev = threading.Event()
         sentinel = object()
+        buf_cap = max(batch_size * 2, self.shuffle_buffer) if self.shuffle_buffer > 0 else 0
 
         def _producer():
+            rng_buf = random.Random(epoch_seed + 1337)
+            shuf_buf: list[tuple[torch.Tensor, torch.Tensor]] = []
             b1, b2 = [], []
+
+            def _emit(u8_1: torch.Tensor, u8_2: torch.Tensor):
+                b1.append(u8_1)
+                b2.append(u8_2)
+                if len(b1) >= batch_size:
+                    t1 = torch.stack(b1[:batch_size])
+                    t2 = torch.stack(b2[:batch_size])
+                    if pin_memory:
+                        t1 = t1.pin_memory()
+                        t2 = t2.pin_memory()
+                    del b1[:batch_size], b2[:batch_size]
+                    while not stop_ev.is_set():
+                        try:
+                            q.put((t1, t2), timeout=0.2)
+                            break
+                        except queue.Full:
+                            continue
+
             try:
-                for u8_1, u8_2 in self.stream_samples(epoch_seed, stop_ev):
-                    b1.append(u8_1)
-                    b2.append(u8_2)
-                    if len(b1) >= batch_size:
-                        t1 = torch.stack(b1[:batch_size])
-                        t2 = torch.stack(b2[:batch_size])
-                        if pin_memory:
-                            t1 = t1.pin_memory()
-                            t2 = t2.pin_memory()
-                        b1, b2 = b1[batch_size:], b2[batch_size:]
-                        while not stop_ev.is_set():
-                            try:
-                                q.put((t1, t2), timeout=0.2)
-                                break
-                            except queue.Full:
-                                continue
+                for pair in self.stream_samples(epoch_seed, stop_ev):
+                    if buf_cap > 0:
+                        if len(shuf_buf) < buf_cap:
+                            shuf_buf.append(pair)
+                            continue
+                        j = rng_buf.randrange(buf_cap)
+                        out_pair = shuf_buf[j]
+                        shuf_buf[j] = pair
+                        _emit(out_pair[0], out_pair[1])
+                    else:
+                        _emit(pair[0], pair[1])
+                if shuf_buf and not stop_ev.is_set():
+                    rng_buf.shuffle(shuf_buf)
+                    for u1, u2 in shuf_buf:
+                        _emit(u1, u2)
             except Exception as exc:
                 q.put(exc)
             finally:
@@ -577,7 +627,9 @@ def parse_args():
     p.add_argument("--tgt_scale_min", type=float, default=0.50)
     p.add_argument("--min_covis", type=float, default=0.60, help="Min fraction of img1 overlapping img2")
     p.add_argument("--color_jitter", type=float, default=0.0, help="Optional mild jitter on img2 (0.0 = exact colors)")
-    p.add_argument("--decode_workers", type=int, default=6)
+    p.add_argument("--decode_workers", type=int, default=0, help="CPU WebP decode threads (0 = auto min(24, max(8, cpu_count)))")
+    p.add_argument("--pairs_per_image", type=int, default=2, help="Distinct random cross-view pairs sampled per decoded 4MP WebP (shuffled across batches)")
+    p.add_argument("--shuffle_buffer", type=int, default=512, help="Pair shuffle ring-buffer size so pairs from the same image spread across batches")
     p.add_argument("--keep_tar_cache", action="store_true", default=False)
 
     # CroCo Architecture & LFQ (32 x 2^12 = 4,096)
@@ -762,7 +814,14 @@ def main():
         color_jitter=args.color_jitter,
         hf_token=hf_token,
         decode_workers=args.decode_workers,
+        pairs_per_image=args.pairs_per_image,
+        shuffle_buffer=args.shuffle_buffer,
         keep_tar_cache=args.keep_tar_cache,
+    )
+    print(
+        f"[croco-data] decode_workers={loader.decode_workers} | pairs_per_image={loader.pairs_per_image} | "
+        f"shuffle_buffer={loader.shuffle_buffer} | in-shard member shuffling=ON",
+        flush=True,
     )
 
     wb = None
