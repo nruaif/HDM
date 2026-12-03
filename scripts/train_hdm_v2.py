@@ -69,6 +69,8 @@ from transformers import AutoTokenizer, Qwen3Model
 import xut.env
 xut.env.TORCH_COMPILE = False
 from xut.modules.axial_rope import make_axial_pos_no_cache, make_cropped_pos
+from xut.modules.croco_lfq import CroCoLFQ, CroCoLFQConditioner, load_croco_lfq
+from xut.modules.qwen_lfq import Qwen3LFQGenerator, load_qwen_lfq
 from xut.optim import CautiousAdamW
 from xut.xut import XUDiT
 
@@ -1505,7 +1507,7 @@ def load_hdm_eqsdxl_v2(
     # Drop unrelated optional keys cleanly if loading from another experiment
     state_dict = {
         k: v for k, v in state_dict.items()
-        if not k.startswith(("tag_ple.", "d_emb.", "w_emb."))
+        if not k.startswith(("tag_ple.", "d_emb.", "w_emb.", "lfq_cond."))
     }
     has_mmdit_in_ckpt = any(_is_mmdit_txt_key(k) for k in state_dict)
     if mmdit_layers == 0 and has_mmdit_in_ckpt:
@@ -1545,6 +1547,7 @@ def build_mup_optimizer(
     weight_decay: float = 0.01,
     use_cuda: bool = True,
     cautious_wd: bool = True,
+    extra_param_groups: list[dict] | None = None,
 ) -> torch.optim.Optimizer:
     grouped: dict[tuple[float, float], list[torch.nn.Parameter]] = defaultdict(list)
     for _, param in model.named_parameters():
@@ -1560,6 +1563,8 @@ def build_mup_optimizer(
         eff_wd = 0.0 if param.ndim < 2 else weight_decay
         grouped[(eff_lr, eff_wd)].append(param)
     param_groups = [{"params": ps, "lr": lr_v, "weight_decay": wd_v} for (lr_v, wd_v), ps in grouped.items()]
+    if extra_param_groups:
+        param_groups.extend(extra_param_groups)
     if cautious_wd:
         return CautiousAdamW(param_groups, lr=base_lr, betas=(0.9, 0.98), foreach=use_cuda)
     return torch.optim.AdamW(param_groups, lr=base_lr, betas=(0.9, 0.98), fused=use_cuda)
@@ -1647,15 +1652,28 @@ def run_validation(
     tread_gamma2: float = 0.5,
     seed: int = 42,
     num_loops: int = 1,
-) -> tuple[Path, Path, Path | None]:
+    lfq_cond: CroCoLFQConditioner | None = None,
+    croco_lfq: CroCoLFQ | None = None,
+    qwen_lfq: Qwen3LFQGenerator | None = None,
+    val_oracle_imgs: torch.Tensor | None = None,
+    val_oracle_caps: list[str] | None = None,
+    qwen_val_temp: float = 0.9,
+    qwen_val_top_p: float = 0.95,
+    qwen_val_cfg: float = 2.0,
+) -> tuple[Path, Path, Path | None, Path | None]:
     """
     OG unshifted uniform Euler validation:
       1. `val_step_XXXXXX_grid.jpg`: `len(prompts)` samples @ `resolution x resolution` (at `num_loops`).
+         When `--qwen_lfq_ckpt` is set alongside `--croco_lfq_ckpt`, runs FULL Stage-2+3 inference:
+         `Text -> Qwen3LFQGenerator -> 32 x 2^12 LFQ tokens -> CroCoLFQConditioner -> XUDiT`!
       2. `val_step_XXXXXX_ar_grid.jpg`: 4 aspect ratios (`512x768`, `768x512`, `512x512`, `672x512`).
-      3. When `num_loops > 1`, `val_step_XXXXXX_loops_grid.jpg`: 4 prompts x `[Loop x1 .. Loop xN]`
-         from the exact same seed to visualize iterative latent refinement across loops!
+      3. When `num_loops > 1`, `val_step_XXXXXX_loops_grid.jpg`: 4 prompts x `[Loop x1 .. Loop xN]`.
+      4. When `--croco_lfq_ckpt` is active and oracle images are available, `val_step_XXXXXX_lfq_oracle.jpg`:
+         `[Real Image GT | DiT (Prompt + 32 LFQ codes) | DiT (Prompt only, null LFQ)]`!
     """
     model.eval()
+    if lfq_cond is not None:
+        lfq_cond.eval()
     neg_prompts = [VAL_NEG_PROMPT] * len(prompts)
     pos_tok = tokenizer(prompts, padding="longest", pad_to_multiple_of=8, truncation=True, max_length=128, return_tensors="pt")
     neg_tok = tokenizer(neg_prompts, padding="longest", pad_to_multiple_of=8, truncation=True, max_length=128, return_tensors="pt")
@@ -1663,6 +1681,23 @@ def run_validation(
     with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
         pos_emb = text_encoder(input_ids=pos_tok.input_ids.to(device), attention_mask=pos_tok.attention_mask.to(device))
         neg_emb = text_encoder(input_ids=neg_tok.input_ids.to(device), attention_mask=neg_tok.attention_mask.to(device))
+        if lfq_cond is not None:
+            if qwen_lfq is not None:
+                qwen_codes = qwen_lfq.generate_codes(
+                    prompts,
+                    tokenizer,
+                    max_txt_len=128,
+                    temperature=qwen_val_temp,
+                    top_p=qwen_val_top_p,
+                    cfg_scale=qwen_val_cfg,
+                    seed=seed,
+                )
+                pos_lfq = lfq_cond(qwen_codes)
+            else:
+                pos_lfq = lfq_cond.null_tokens(len(prompts), device, pos_emb.dtype)
+            neg_lfq = lfq_cond.null_tokens(len(prompts), device, neg_emb.dtype)
+            pos_emb = torch.cat([pos_emb, pos_lfq.to(pos_emb.dtype)], dim=1)
+            neg_emb = torch.cat([neg_emb, neg_lfq.to(neg_emb.dtype)], dim=1)
 
     lat_s = resolution // 8
     gen = torch.Generator(device=device).manual_seed(seed)
@@ -1729,6 +1764,52 @@ def run_validation(
         loops_jpg = out_dir / f"val_step_{step:06d}_loops_grid.jpg"
         lp_grid.save(loops_jpg, "JPEG", quality=88, optimize=True)
 
+    # Oracle CroCo-LFQ Conditioning Grid: [Real GT | DiT(Prompt + 32 LFQ) | DiT(Prompt only)]
+    lfq_oracle_jpg: Path | None = None
+    if lfq_cond is not None and croco_lfq is not None and val_oracle_imgs is not None and val_oracle_caps:
+        n_or = min(4, val_oracle_imgs.size(0), len(val_oracle_caps))
+        or_u8 = val_oracle_imgs[:n_or].to(device)
+        or_caps = list(val_oracle_caps[:n_or])
+        or_neg = [VAL_NEG_PROMPT] * n_or
+        or_ptok = tokenizer(or_caps, padding="longest", pad_to_multiple_of=8, truncation=True, max_length=128, return_tensors="pt")
+        or_ntok = tokenizer(or_neg, padding="longest", pad_to_multiple_of=8, truncation=True, max_length=128, return_tensors="pt")
+        with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+            or_codes = croco_lfq.encode_indices(or_u8, is_normalized=False)
+            or_pemb = text_encoder(input_ids=or_ptok.input_ids.to(device), attention_mask=or_ptok.attention_mask.to(device))
+            or_nemb = text_encoder(input_ids=or_ntok.input_ids.to(device), attention_mask=or_ntok.attention_mask.to(device))
+            or_lfq = lfq_cond(or_codes)
+            or_null = lfq_cond.null_tokens(n_or, device, or_pemb.dtype)
+            or_with_lfq = torch.cat([or_pemb, or_lfq.to(or_pemb.dtype)], dim=1)
+            or_txt_only = torch.cat([or_pemb, or_null.to(or_pemb.dtype)], dim=1)
+            or_uncond = torch.cat([or_nemb, or_null.to(or_nemb.dtype)], dim=1)
+
+        g_or = torch.Generator(device=device).manual_seed(seed + 555)
+        z_or = torch.randn((n_or, 4, lat_s, lat_s), generator=g_or, device=device, dtype=torch.float32)
+        ar_or = torch.zeros(n_or, device=device, dtype=amp_dtype)
+        pm_or = make_axial_pos_no_cache(lat_s // 2, lat_s // 2, device=device, dtype=amp_dtype)[None].expand(n_or, -1, -1)
+        z_with = _euler_cfg_sample(
+            model, z_or, or_with_lfq, or_uncond, pm_or, ar_or, num_steps, cfg_scale, tread_gamma2, amp_dtype, num_loops=num_loops
+        )
+        z_only = _euler_cfg_sample(
+            model, z_or, or_txt_only, or_uncond, pm_or, ar_or, num_steps, cfg_scale, tread_gamma2, amp_dtype, num_loops=num_loops
+        )
+        imgs_with = decode_eq_sdxl(vae, z_with, mean, std)
+        imgs_only = decode_eq_sdxl(vae, z_only, mean, std)
+        hdr_h = 28
+        or_grid = Image.new("RGB", (resolution * 3, hdr_h + resolution * n_or), (18, 18, 22))
+        draw_or = ImageDraw.Draw(or_grid)
+        for c_i, lbl in enumerate(["Real GT (Source -> 32 LFQ)", "DiT (Prompt + 32 LFQ)", "DiT (Prompt Only)"]):
+            draw_or.text((c_i * resolution + 10, 7), lbl, fill=(240, 240, 245))
+        for r_i in range(n_or):
+            gt_pil = Image.fromarray(val_oracle_imgs[r_i].permute(1, 2, 0).cpu().numpy()).resize(
+                (resolution, resolution), Image.Resampling.BICUBIC
+            )
+            or_grid.paste(gt_pil, (0, hdr_h + r_i * resolution))
+            or_grid.paste(imgs_with[r_i], (resolution, hdr_h + r_i * resolution))
+            or_grid.paste(imgs_only[r_i], (resolution * 2, hdr_h + r_i * resolution))
+        lfq_oracle_jpg = out_dir / f"val_step_{step:06d}_lfq_oracle.jpg"
+        or_grid.save(lfq_oracle_jpg, "JPEG", quality=88, optimize=True)
+
     if vae_was_cpu:
         vae.to("cpu")
     torch.cuda.empty_cache()
@@ -1747,9 +1828,12 @@ def run_validation(
     ar_grid.save(ar_jpg, "JPEG", quality=88, optimize=True)
 
     lp_msg = f" & Loops -> {loops_jpg.name}" if loops_jpg is not None else ""
-    print(f"[val] Saved {len(imgs)} square samples (Loop x{num_loops}) -> {grid_jpg.name} & Multi-AR -> {ar_jpg.name}{lp_msg}", flush=True)
+    or_msg = f" & LFQ-Oracle -> {lfq_oracle_jpg.name}" if lfq_oracle_jpg is not None else ""
+    print(f"[val] Saved {len(imgs)} square samples (Loop x{num_loops}) -> {grid_jpg.name} & Multi-AR -> {ar_jpg.name}{lp_msg}{or_msg}", flush=True)
     model.train()
-    return grid_jpg, ar_jpg, loops_jpg
+    if lfq_cond is not None:
+        lfq_cond.train()
+    return grid_jpg, ar_jpg, loops_jpg, lfq_oracle_jpg
 
 
 def load_val_prompts(prompts_file: str, num_prompts: int = 12) -> list[str]:
@@ -1839,6 +1923,19 @@ def parse_args():
     p.add_argument("--no_loop_xsa", dest="loop_xsa", action="store_false")
     p.add_argument("--loop_xsa_warmup", type=int, default=500, help="Steps to linearly ramp XSA alpha 0->1 when continuing from non-looped ckpt (0 on resume)")
     p.add_argument("--loop_loss_mode", type=str, default="final_mean", choices=["final_mean", "exp", "final_only"], help="Deep Supervision loop loss weighting (paper best: final_mean)")
+
+    # Stage-3 CroCo-LFQ (32 x 2^12 visual token conditioning + optional Stage-2 Qwen3 validator)
+    p.add_argument("--croco_lfq_ckpt", type=str, default="", help="Path to Stage-1 croco_lfq_latest.safetensors (enables 32 x 2^12 LFQ conditioning)")
+    p.add_argument("--croco_lfq_config", type=str, default="", help="Optional path to croco_lfq_config.json (auto-detected beside ckpt)")
+    p.add_argument("--qwen_lfq_ckpt", type=str, default="", help="Optional Stage-2 qwen_lfq_latest.safetensors for end-to-end Text->Qwen->LFQ->DiT validation")
+    p.add_argument("--lfq_cond_layers", type=int, default=2, help="Transformer depth of CroCoLFQConditioner adapter")
+    p.add_argument("--lfq_cond_dim", type=int, default=512, help="Hidden width of CroCoLFQConditioner adapter")
+    p.add_argument("--lfq_cond_lr", type=float, default=1e-4, help="AdamW LR for CroCoLFQConditioner parameters")
+    p.add_argument("--lfq_drop_prob", type=float, default=0.15, help="Independent dropout probability for LFQ tokens during training")
+    p.add_argument("--joint_drop_prob", type=float, default=0.05, help="Joint dropout probability dropping BOTH text & LFQ tokens (uncond CFG)")
+    p.add_argument("--qwen_val_temp", type=float, default=0.9, help="Sampling temperature when --qwen_lfq_ckpt generates val tokens")
+    p.add_argument("--qwen_val_top_p", type=float, default=0.95, help="Top-p nucleus threshold for Stage-2 val token sampling")
+    p.add_argument("--qwen_val_cfg", type=float, default=2.0, help="Logit CFG scale for Stage-2 val token sampling")
 
     # Optimization & Runtime
     p.add_argument("--batch_size", type=int, default=16)
@@ -2113,6 +2210,72 @@ def main():
             flush=True,
         )
 
+    # Stage-3 CroCo-LFQ (32 x 2^12) Conditioner + optional Stage-2 Qwen3 Validator
+    croco_lfq: CroCoLFQ | None = None
+    lfq_cond: CroCoLFQConditioner | None = None
+    qwen_lfq: Qwen3LFQGenerator | None = None
+    extra_opt_groups: list[dict] = []
+    if args.croco_lfq_ckpt and args.croco_lfq_ckpt.strip():
+        assert not use_preencoded, "--croco_lfq_ckpt requires pixel streaming mode (cannot combine with --latents_repo)!"
+        print(f"[lfq] Loading frozen Stage-1 CroCo-LFQ tokenizer from {args.croco_lfq_ckpt}...", flush=True)
+        croco_lfq = load_croco_lfq(
+            args.croco_lfq_ckpt,
+            device=device,
+            dtype=amp_dtype,
+            config_path=args.croco_lfq_config or None,
+            eval_frozen=True,
+        )
+        lfq_cond = CroCoLFQConditioner(
+            ctx_dim=model.ctx_dim,
+            num_tokens=croco_lfq.num_tokens,
+            num_bits=croco_lfq.num_bits,
+            hidden_dim=args.lfq_cond_dim,
+            depth=args.lfq_cond_layers,
+        ).to(device)
+        # Initialize neutral baseline token from Qwen3 <pad> hidden state
+        with torch.no_grad(), torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+            pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+            pad_in = torch.tensor([[pad_id]], device=device, dtype=torch.long)
+            pad_m = torch.ones_like(pad_in)
+            pad_vec = text_encoder(input_ids=pad_in, attention_mask=pad_m)[0, 0]
+            lfq_cond.init_neutral_from_qwen(pad_vec)
+        # Load saved lfq_cond.* weights if resuming (or continuing from an LFQ-conditioned checkpoint)
+        cond_src = args.resume or args.init_ckpt_local
+        if cond_src and Path(cond_src).is_file():
+            raw_c = clean_state_dict(load_file(cond_src, device="cpu"))
+            lfq_sd = {k[len("lfq_cond.") :]: v for k, v in raw_c.items() if k.startswith("lfq_cond.")}
+            if lfq_sd:
+                lfq_cond.load_state_dict(lfq_sd, strict=True)
+                print(f"[lfq] Loaded trained CroCoLFQConditioner weights ({len(lfq_sd)} tensors) from {cond_src}", flush=True)
+        cond_decay, cond_no_decay = [], []
+        for n_p, p_t in lfq_cond.named_parameters():
+            if not p_t.requires_grad:
+                continue
+            if p_t.ndim < 2 or n_p.endswith(".bias") or "norm" in n_p or "emb" in n_p or "tok" in n_p:
+                cond_no_decay.append(p_t)
+            else:
+                cond_decay.append(p_t)
+        if cond_decay:
+            extra_opt_groups.append({"params": cond_decay, "lr": args.lfq_cond_lr, "weight_decay": args.weight_decay})
+        if cond_no_decay:
+            extra_opt_groups.append({"params": cond_no_decay, "lr": args.lfq_cond_lr, "weight_decay": 0.0})
+        lfq_p = sum(p.numel() for p in lfq_cond.parameters())
+        print(
+            f"[lfq] Stage-3 CroCoLFQConditioner active ({lfq_p / 1e6:.2f}M params, lr={args.lfq_cond_lr}, "
+            f"tokens={croco_lfq.num_tokens}x2^{croco_lfq.num_bits}, lfq_drop={args.lfq_drop_prob}, joint_drop={args.joint_drop_prob})",
+            flush=True,
+        )
+        if args.qwen_lfq_ckpt and args.qwen_lfq_ckpt.strip():
+            print(f"[lfq] Loading Stage-2 Qwen3LFQGenerator for end-to-end validation from {args.qwen_lfq_ckpt}...", flush=True)
+            qwen_lfq = load_qwen_lfq(
+                args.qwen_lfq_ckpt,
+                qwen_repo=args.hdm_repo,
+                qwen_subfolder="text_encoder",
+                device=device,
+                dtype=amp_dtype,
+                eval_frozen=True,
+            )
+
     if args.compile and device.type == "cuda":
         act_budget = max(0.0, min(1.0, float(args.activation_memory_budget)))
         print(f"Compiling XUDiT blocks (dynamic=True, functorch.activation_memory_budget={act_budget})...", flush=True)
@@ -2124,7 +2287,9 @@ def main():
         weight_decay=args.weight_decay,
         use_cuda=(device.type == "cuda"),
         cautious_wd=args.cautious_wd,
+        extra_param_groups=extra_opt_groups or None,
     )
+    all_trainable_params = list(model.parameters()) + (list(lfq_cond.parameters()) if lfq_cond is not None else [])
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and amp_dtype == torch.float16))
     print(
         f"[optim] {'CautiousAdamW' if args.cautious_wd else 'AdamW'} | muP base_lr={args.lr} | "
@@ -2141,11 +2306,13 @@ def main():
     tagged_save_dtype = save_dtype_map[args.save_dtype]
     last_val_t = time.time()
     last_save_t = time.time()
+    val_oracle_imgs: torch.Tensor | None = None
+    val_oracle_caps: list[str] | None = None
 
     def _do_val(step_idx: int, caption: str, extra_log: dict | None = None):
         nonlocal last_val_t
         with tok_lock:
-            g_path, ar_path, lp_path = run_validation(
+            g_path, ar_path, lp_path, or_path = run_validation(
                 model,
                 text_encoder,
                 tokenizer,
@@ -2163,6 +2330,14 @@ def main():
                 tread_gamma2=args.val_tread_gamma2,
                 seed=args.seed,
                 num_loops=loop_n,
+                lfq_cond=lfq_cond,
+                croco_lfq=croco_lfq,
+                qwen_lfq=qwen_lfq,
+                val_oracle_imgs=val_oracle_imgs,
+                val_oracle_caps=val_oracle_caps,
+                qwen_val_temp=args.qwen_val_temp,
+                qwen_val_top_p=args.qwen_val_top_p,
+                qwen_val_cfg=args.qwen_val_cfg,
             )
         if wb is not None:
             import wandb
@@ -2172,6 +2347,8 @@ def main():
             }
             if lp_path is not None:
                 payload["val/loops_grid"] = wandb.Image(str(lp_path), caption=f"{caption} (Loop x1..x{loop_n})")
+            if or_path is not None:
+                payload["val/lfq_oracle_grid"] = wandb.Image(str(or_path), caption=f"{caption} (CroCo-LFQ Oracle)")
             if extra_log:
                 payload.update(extra_log)
             wb.log(payload, step=step_idx)
@@ -2180,6 +2357,9 @@ def main():
     def _save_ckpt(tag: str, epoch_idx: int, step_idx: int):
         nonlocal last_save_t
         clean_sd = clean_state_dict(model.state_dict())
+        if lfq_cond is not None:
+            for k_c, v_c in lfq_cond.state_dict().items():
+                clean_sd[f"lfq_cond.{k_c}"] = v_c.detach().cpu().contiguous()
 
         def _atomic_save(sd: dict[str, torch.Tensor], fname: str):
             dst = out_dir / fname
@@ -2210,6 +2390,8 @@ def main():
                     "loop": loop_n,
                     "loop_xsa": bool(args.loop_xsa and loop_n > 1),
                     "loop_loss_mode": args.loop_loss_mode,
+                    "croco_lfq_ckpt": args.croco_lfq_ckpt,
+                    "qwen_lfq_ckpt": args.qwen_lfq_ckpt,
                 },
                 indent=2,
             ),
@@ -2229,13 +2411,23 @@ def main():
         q: queue.Queue = queue.Queue(maxsize=max_prefetch)
         stop_ev = threading.Event()
         sentinel = object()
+        use_lfq = lfq_cond is not None
 
         def _producer():
             try:
                 for batch_data, pos_b, ar_b, caps_b in batch_iter:
                     if stop_ev.is_set():
                         break
-                    caps_drop = ["" if random.random() < args.cond_drop_prob else c for c in caps_b]
+                    caps_drop: list[str] = []
+                    lfq_keep_list: list[bool] = []
+                    for c in caps_b:
+                        if use_lfq and random.random() < args.joint_drop_prob:
+                            caps_drop.append("")
+                            lfq_keep_list.append(False)
+                        else:
+                            caps_drop.append("" if random.random() < args.cond_drop_prob else c)
+                            lfq_keep_list.append(True if not use_lfq else (random.random() >= args.lfq_drop_prob))
+                    lfq_keep = torch.tensor(lfq_keep_list, dtype=torch.bool)
                     with tok_lock:
                         toks = tokenizer(
                             caps_drop,
@@ -2253,7 +2445,8 @@ def main():
                         ar_b = ar_b.pin_memory()
                         inp_ids = inp_ids.pin_memory()
                         attn_m = attn_m.pin_memory()
-                    item = (batch_data, pos_b, ar_b, inp_ids, attn_m)
+                        lfq_keep = lfq_keep.pin_memory()
+                    item = (batch_data, pos_b, ar_b, inp_ids, attn_m, lfq_keep, list(caps_b))
                     while not stop_ev.is_set():
                         try:
                             q.put(item, timeout=0.2)
@@ -2303,6 +2496,8 @@ def main():
     last_epoch = int(args.start_epoch)
 
     model.train()
+    if lfq_cond is not None:
+        lfq_cond.train()
     optimizer.zero_grad(set_to_none=True)
 
     for epoch in range(args.start_epoch, args.epochs + 1):
@@ -2318,7 +2513,7 @@ def main():
         while True:
             t_wait0 = time.perf_counter()
             try:
-                batch_data, pos_b, ar_b, inp_ids, attn_m = next(it)
+                batch_data, pos_b, ar_b, inp_ids, attn_m, lfq_keep, raw_caps_b = next(it)
             except StopIteration:
                 break
             wait_ms = (time.perf_counter() - t_wait0) * 1000.0
@@ -2328,6 +2523,11 @@ def main():
                 model.set_xsa_alpha(min(1.0, float(global_step) / float(xsa_warmup_steps)))
 
             b = batch_data.shape[0]
+            if lfq_cond is not None and val_oracle_imgs is None and not use_preencoded:
+                n_cap = min(4, b)
+                val_oracle_imgs = batch_data[:n_cap].clone()
+                val_oracle_caps = list(raw_caps_b[:n_cap])
+
             if use_preencoded:
                 latents = batch_data.to(device=device, dtype=torch.float32, non_blocking=True)
             else:
@@ -2338,6 +2538,11 @@ def main():
                 ctx = text_encoder(
                     input_ids=inp_ids.to(device, non_blocking=True),
                     attention_mask=attn_m.to(device, non_blocking=True),
+                )
+                lfq_codes = (
+                    croco_lfq.encode_indices(u8_gpu, is_normalized=False)
+                    if croco_lfq is not None
+                    else None
                 )
 
             pos_gpu = pos_b.to(device=device, dtype=amp_dtype, non_blocking=True)
@@ -2350,10 +2555,15 @@ def main():
             target = noise - latents
 
             with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+                if lfq_cond is not None and lfq_codes is not None:
+                    lfq_ctx = lfq_cond(lfq_codes, keep_mask=lfq_keep.to(device, non_blocking=True))
+                    ctx_in = torch.cat([ctx, lfq_ctx.to(ctx.dtype)], dim=1)
+                else:
+                    ctx_in = ctx
                 pred = model(
                     noisy.to(amp_dtype),
                     t.view(b).to(amp_dtype),
-                    ctx=ctx,
+                    ctx=ctx_in,
                     pos_map=pos_gpu,
                     addon_info=ar_gpu,
                     num_loops=loop_n,
@@ -2380,7 +2590,7 @@ def main():
 
             if args.grad_clip > 0:
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                torch.nn.utils.clip_grad_norm_(all_trainable_params, args.grad_clip)
             scaler.step(optimizer)
             scaler.update()
             optimizer.zero_grad(set_to_none=True)
@@ -2430,6 +2640,8 @@ def main():
                         log_dict["train/loop_gain"] = l1_val - ln_val
                         if xsa_warmup_steps > 0:
                             log_dict["train/xsa_alpha"] = min(1.0, float(global_step) / float(xsa_warmup_steps))
+                    if lfq_cond is not None:
+                        log_dict["train/lfq_out_scale"] = float(lfq_cond.out_scale.detach().abs().mean().item())
                     wb.log(log_dict, step=global_step)
 
             acc_loss.zero_()
