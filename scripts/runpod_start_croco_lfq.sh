@@ -43,14 +43,20 @@ fi
         --croco_preset vit_base \
         --croco_cache_dir /data/hf_cache/croco \
         --img_size 224 \
-        --mask_ratio 0.90 \
+        --mask_ratio 0.95 \
+        --full_mask_prob 0.50 \
         --num_tokens 32 \
         --num_bits 12 \
+        --bottleneck_layers 4 \
+        --post_q_layers 2 \
+        --entropy_loss_weight 0.01 \
+        --commitment_loss_weight 0.05 \
+        --lfq_aux_warmup 2000 \
         --batch_size 64 \
         --grad_accum 1 \
-        --lr 2e-4 \
+        --lr 3e-4 \
         --backbone_lr_mult 0.5 \
-        --warmup_steps 1500 \
+        --warmup_steps 500 \
         --max_steps 100000 \
         --val_every 1000 \
         --val_every_minutes 30 \

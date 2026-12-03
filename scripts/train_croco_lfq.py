@@ -908,7 +908,10 @@ def run_croco_validation(
     amp_dtype: torch.dtype,
 ) -> tuple[Path, dict[str, float]]:
     """
-    Render `[View2 Ref | View1 Masked (90%) | CroCo-LFQ Recon | View1 GT]` on 8 fixed real anime pairs.
+    Render 5-column validation grid on fixed real anime pairs:
+      [View2 Ref (-> 32 LFQ) | View1 Masked | CroCo Recon (Ref+Mask) | Pure 32-LFQ (100% Mask!) | View1 GT]
+    Also measures `val/cross_view_gain = mse(wrong_ref) - mse(true_ref)` to directly verify that
+    the decoder is actively reading visual information through the 32 LFQ tokens!
     """
     was_training = model.training
     model.eval()
@@ -918,28 +921,40 @@ def run_croco_validation(
 
     with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
         out = model(img1, img2, fixed_mask=mask)
+        # Wrong-reference ablation (roll img2 by 1): measures actual cross-view information gain!
+        out_wrong = model(img1, torch.roll(img2, shifts=1, dims=0), fixed_mask=mask)
+        # Pure 32-LFQ reconstruction (100% masked, ZERO visible target patches -> decodes img2 strictly from 32 codes!)
+        pred_pure, tgt_pure = model.reconstruct_from_tokens_only(img2, is_normalized=True)
+
     recon_loss = float(criterion(out["pred"], out["mask"], out["target"]).item())
+    wrong_ref_loss = float(criterion(out_wrong["pred"], out_wrong["mask"], out_wrong["target"]).item())
+    cross_view_gain = wrong_ref_loss - recon_loss
+    all_mask = torch.ones_like(mask)
+    pure_lfq_loss = float(criterion(pred_pure, all_mask, tgt_pure).item())
     perplexity = float(out["perplexity"].item())
     unique_codes = int(torch.unique(out["indices"]).numel())
     bit_mean = float(out["bit_mean"].item())
 
     pred_patches = out["pred"].float()
     tgt_patches = out["target"].float()
+    pure_patches = pred_pure.float()
+    tgt_pure_f = tgt_pure.float()
     if criterion.norm_pix_loss:
-        # De-normalize predicted patches using target patch mean/std for clean RGB visualization
         p_mean = tgt_patches.mean(dim=-1, keepdim=True)
         p_std = (tgt_patches.var(dim=-1, keepdim=True) + 1e-6).sqrt()
         pred_patches = pred_patches * p_std + p_mean
+        pm2 = tgt_pure_f.mean(dim=-1, keepdim=True)
+        ps2 = (tgt_pure_f.var(dim=-1, keepdim=True) + 1e-6).sqrt()
+        pure_patches = pure_patches * ps2 + pm2
 
     m_exp = mask.unsqueeze(-1).float()
-    # Composite: keep 10% visible GT patches + fill 90% masked patches with decoder prediction
     comp_patches = tgt_patches * (1.0 - m_exp) + pred_patches * m_exp
     vis_only_patches = tgt_patches * (1.0 - m_exp)
 
     ref_rgb = model.denormalize_rgb(img2.float())
     gt_rgb = model.denormalize_rgb(img1.float())
     comp_rgb = model.denormalize_rgb(model.unpatchify(comp_patches))
-    # For masked input preview, gray out masked patches cleanly in RGB space
+    pure_rgb = model.denormalize_rgb(model.unpatchify(pure_patches))
     masked_rgb = model.denormalize_rgb(model.unpatchify(vis_only_patches))
     patch_mask_img = model.unpatchify(m_exp.expand_as(tgt_patches))
     masked_rgb = masked_rgb * (1.0 - patch_mask_img) + 0.18 * patch_mask_img
@@ -947,13 +962,19 @@ def run_croco_validation(
     s = model.img_size
     n = img1.size(0)
     hdr_h = 26
-    labels = ["View2 Ref (-> 32 LFQ)", f"View1 Masked ({int(model.mask_ratio * 100)}%)", "CroCo-LFQ Recon", "View1 GT"]
-    grid = Image.new("RGB", (s * 4, hdr_h + s * n), (18, 18, 22))
+    labels = [
+        "View2 Ref (-> 32 LFQ)",
+        f"View1 Masked ({int(model.mask_ratio * 100)}%)",
+        "CroCo Recon",
+        "Pure 32-LFQ (100% Mask)",
+        "View1 GT",
+    ]
+    grid = Image.new("RGB", (s * 5, hdr_h + s * n), (18, 18, 22))
     draw = ImageDraw.Draw(grid)
     for c_i, lbl in enumerate(labels):
-        draw.text((c_i * s + 8, 6), lbl, fill=(240, 240, 245))
+        draw.text((c_i * s + 6, 6), lbl, fill=(240, 240, 245))
     for r_i in range(n):
-        row_imgs = [ref_rgb[r_i], masked_rgb[r_i], comp_rgb[r_i], gt_rgb[r_i]]
+        row_imgs = [ref_rgb[r_i], masked_rgb[r_i], comp_rgb[r_i], pure_rgb[r_i], gt_rgb[r_i]]
         for c_i, im_t in enumerate(row_imgs):
             grid.paste(_tensor_to_pil(im_t), (c_i * s, hdr_h + r_i * s))
 
@@ -963,6 +984,9 @@ def run_croco_validation(
         model.train()
     metrics = {
         "val/recon_mse": recon_loss,
+        "val/wrong_ref_mse": wrong_ref_loss,
+        "val/cross_view_gain": cross_view_gain,
+        "val/pure_lfq_mse": pure_lfq_loss,
         "val/perplexity": perplexity,
         "val/unique_codes": float(unique_codes),
         "val/bit_mean": bit_mean,
@@ -1068,16 +1092,18 @@ def parse_args():
     p.add_argument("--croco_cache_dir", type=str, default="/data/hf_cache/croco")
     p.add_argument("--img_size", type=int, default=224)
     p.add_argument("--patch_size", type=int, default=16)
-    p.add_argument("--mask_ratio", type=float, default=0.90)
+    p.add_argument("--mask_ratio", type=float, default=0.95, help="Mask ratio on cross-view target img1 (0.95 prevents visible-patch bypass collapse)")
+    p.add_argument("--full_mask_prob", type=float, default=0.50, help="Fraction of every batch trained with 100%-masked same-view reconstruction (0 visible patches -> forces 100% info through the 32 LFQ tokens!)")
     p.add_argument("--num_tokens", type=int, default=32)
     p.add_argument("--num_bits", type=int, default=12)
-    p.add_argument("--bottleneck_layers", type=int, default=2)
+    p.add_argument("--bottleneck_layers", type=int, default=4)
     p.add_argument("--bottleneck_causal", action="store_true", default=True)
     p.add_argument("--no_bottleneck_causal", dest="bottleneck_causal", action="store_false")
-    p.add_argument("--post_q_layers", type=int, default=1)
+    p.add_argument("--post_q_layers", type=int, default=2)
     p.add_argument("--norm_pix_loss", action="store_true", default=False, help="Per-patch normalized MSE (CroCo paper default; off by default to preserve anime color/palette)")
-    p.add_argument("--entropy_loss_weight", type=float, default=0.10)
-    p.add_argument("--commitment_loss_weight", type=float, default=0.25)
+    p.add_argument("--entropy_loss_weight", type=float, default=0.01, help="LFQ 4096-way entropy weight (keep <=0.02 so aux loss doesn't drown recon gradients)")
+    p.add_argument("--commitment_loss_weight", type=float, default=0.05, help="LFQ commitment weight (keep <=0.05 so bits stay free to flip early)")
+    p.add_argument("--lfq_aux_warmup", type=int, default=2000, help="Steps to linearly ramp LFQ aux loss 0->1 so bottleneck & decoder lock onto visual features first")
     p.add_argument("--diversity_gamma", type=float, default=1.0)
     p.add_argument("--inv_temperature", type=float, default=1.0, help="1.0 for standard LFQ, ~10.0 if --spherical")
     p.add_argument("--spherical", action="store_true", default=False, help="Use BSQ unit-sphere LFQ variant")
@@ -1090,9 +1116,9 @@ def parse_args():
     p.add_argument("--start_epoch", type=int, default=1)
     p.add_argument("--start_step", type=int, default=0)
     p.add_argument("--max_steps", type=int, default=100000)
-    p.add_argument("--lr", type=float, default=2e-4)
+    p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--backbone_lr_mult", type=float, default=0.5, help="LR multiplier for pretrained CroCo encoder/decoder")
-    p.add_argument("--warmup_steps", type=int, default=1500)
+    p.add_argument("--warmup_steps", type=int, default=500)
     p.add_argument("--min_lr_ratio", type=float, default=0.05)
     p.add_argument("--weight_decay", type=float, default=0.05)
     p.add_argument("--grad_clip", type=float, default=1.0)
@@ -1365,6 +1391,8 @@ def main():
     zero_g = torch.zeros((), device=device, dtype=torch.float32)
     acc_total = zero_g.clone()
     acc_recon = zero_g.clone()
+    acc_croco = zero_g.clone()
+    acc_pure = zero_g.clone()
     acc_aux = zero_g.clone()
     acc_ent = zero_g.clone()
     acc_commit = zero_g.clone()
@@ -1380,6 +1408,8 @@ def main():
     wait_ms_ema = 0.0
     stop_all = False
     last_epoch = int(args.start_epoch)
+    full_mask_p = max(0.0, min(1.0, float(args.full_mask_prob)))
+    lfq_aux_warmup = 0 if args.resume else max(0, int(args.lfq_aux_warmup))
 
     train_model.train()
     optimizer.zero_grad(set_to_none=True)
@@ -1413,11 +1443,33 @@ def main():
 
             img1 = model.preprocess_u8(u8_1.to(device, non_blocking=True))
             img2 = model.preprocess_u8(u8_2.to(device, non_blocking=True))
+            b_cur = img1.size(0)
+
+            # Hybrid batch: (1 - full_mask_p) true CroCo cross-view (95% masked img1) +
+            #               full_mask_p pure 32-LFQ same-view (100% masked img2, ZERO visible patches!)
+            n_full = int(round(b_cur * full_mask_p))
+            if n_full > 0:
+                full_mask_b = torch.zeros(b_cur, dtype=torch.bool, device=device)
+                full_mask_b[b_cur - n_full :] = True
+                img_tgt = torch.where(full_mask_b.view(b_cur, 1, 1, 1), img2, img1)
+            else:
+                full_mask_b = None
+                img_tgt = img1
+
+            aux_scale = 1.0 if lfq_aux_warmup <= 0 else min(1.0, float(global_step) / float(lfq_aux_warmup))
 
             with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
-                out = train_model(img1, img2)
-                recon_loss = criterion(out["pred"], out["mask"], out["target"])
-                aux_loss = out["aux_loss"]
+                out = train_model(img_tgt, img2, full_mask=full_mask_b)
+                if full_mask_b is not None and n_full < b_cur:
+                    n_cv = b_cur - n_full
+                    croco_loss = criterion(out["pred"][:n_cv], out["mask"][:n_cv], out["target"][:n_cv])
+                    pure_loss = criterion(out["pred"][n_cv:], out["mask"][n_cv:], out["target"][n_cv:])
+                    recon_loss = (1.0 - full_mask_p) * croco_loss + full_mask_p * pure_loss
+                else:
+                    recon_loss = criterion(out["pred"], out["mask"], out["target"])
+                    croco_loss = recon_loss
+                    pure_loss = recon_loss
+                aux_loss = out["aux_loss"] * aux_scale
                 total_loss = recon_loss + aux_loss
 
             scale_l = 1.0 / float(args.grad_accum)
@@ -1425,6 +1477,8 @@ def main():
 
             acc_total = acc_total + total_loss.detach().float() * scale_l
             acc_recon = acc_recon + recon_loss.detach().float() * scale_l
+            acc_croco = acc_croco + croco_loss.detach().float() * scale_l
+            acc_pure = acc_pure + pure_loss.detach().float() * scale_l
             acc_aux = acc_aux + aux_loss.detach().float() * scale_l
             acc_ent = acc_ent + out["entropy_loss"].float() * scale_l
             acc_commit = acc_commit + out["commit_loss"].float() * scale_l
@@ -1434,7 +1488,7 @@ def main():
             acc_bmean = acc_bmean + out["bit_mean"].float() * scale_l
             acc_bstd = acc_bstd + out["bit_std"].float() * scale_l
             last_indices = out["indices"].detach()
-            imgs_window += img1.size(0)
+            imgs_window += b_cur
             micro_idx += 1
 
             # Update EMA codebook hit tracker on GPU (no sync!)
@@ -1461,6 +1515,8 @@ def main():
             if global_step % args.log_every == 0 or global_step == 1:
                 tot_v = float(acc_total.item())
                 rec_v = float(acc_recon.item())
+                cv_v = float(acc_croco.item())
+                pu_v = float(acc_pure.item())
                 aux_v = float(acc_aux.item())
                 ent_v = float(acc_ent.item())
                 com_v = float(acc_commit.item())
@@ -1479,11 +1535,10 @@ def main():
 
                 pbar.set_postfix(
                     step=global_step,
-                    mse=f"{rec_v:.4f}",
-                    ema=f"{ema_recon:.4f}",
+                    cv=f"{cv_v:.3f}",
+                    pure=f"{pu_v:.3f}",
                     ppl=f"{ppl_v:.0f}",
                     use=f"{ema_usage * 100:.1f}%",
-                    bmean=f"{bm_v:.2f}",
                     ips=f"{ips:.1f}",
                 )
                 if wb is not None:
@@ -1491,8 +1546,11 @@ def main():
                         {
                             "train/loss": tot_v,
                             "train/recon_mse": rec_v,
+                            "train/croco_mse": cv_v,
+                            "train/pure_lfq_mse": pu_v,
                             "train/ema_recon_mse": ema_recon,
                             "train/lfq_aux": aux_v,
+                            "train/lfq_aux_scale": aux_scale,
                             "train/lfq_entropy": ent_v,
                             "train/lfq_commit": com_v,
                             "train/per_sample_entropy": sent_v,
@@ -1512,6 +1570,8 @@ def main():
 
             acc_total.zero_()
             acc_recon.zero_()
+            acc_croco.zero_()
+            acc_pure.zero_()
             acc_aux.zero_()
             acc_ent.zero_()
             acc_commit.zero_()
@@ -1530,8 +1590,10 @@ def main():
                     model, criterion, val_u8_1, val_u8_2, val_mask, out_dir, global_step, device, amp_dtype
                 )
                 print(
-                    f"[val] Step {global_step} | recon_mse={v_metrics['val/recon_mse']:.4f} | "
-                    f"ppl={v_metrics['val/perplexity']:.0f} | uniq={int(v_metrics['val/unique_codes'])} -> {jpg_p.name}",
+                    f"[val] Step {global_step} | croco_mse={v_metrics['val/recon_mse']:.4f} | "
+                    f"pure_lfq_mse={v_metrics['val/pure_lfq_mse']:.4f} | "
+                    f"cv_gain={v_metrics['val/cross_view_gain']:+.4f} | "
+                    f"ppl={v_metrics['val/perplexity']:.0f} -> {jpg_p.name}",
                     flush=True,
                 )
                 if wb is not None:

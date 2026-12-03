@@ -546,8 +546,8 @@ class LFQQuantizer(nn.Module):
         in_dim: int,
         out_dim: int,
         num_bits: int = 12,
-        entropy_loss_weight: float = 0.10,
-        commitment_loss_weight: float = 0.25,
+        entropy_loss_weight: float = 0.01,
+        commitment_loss_weight: float = 0.05,
         diversity_gamma: float = 1.0,
         inv_temperature: float = 1.0,
         spherical: bool = False,
@@ -672,7 +672,7 @@ class CroCoLFQ(nn.Module):
         self,
         img_size: int = 224,
         patch_size: int = 16,
-        mask_ratio: float = 0.90,
+        mask_ratio: float = 0.95,
         enc_embed_dim: int = 768,
         enc_depth: int = 12,
         enc_num_heads: int = 12,
@@ -684,11 +684,11 @@ class CroCoLFQ(nn.Module):
         pos_embed: str = "RoPE100",
         num_tokens: int = 32,
         num_bits: int = 12,
-        bottleneck_layers: int = 2,
+        bottleneck_layers: int = 4,
         bottleneck_causal: bool = True,
-        post_q_layers: int = 1,
-        entropy_loss_weight: float = 0.10,
-        commitment_loss_weight: float = 0.25,
+        post_q_layers: int = 2,
+        entropy_loss_weight: float = 0.01,
+        commitment_loss_weight: float = 0.05,
         diversity_gamma: float = 1.0,
         inv_temperature: float = 1.0,
         spherical: bool = False,
@@ -778,10 +778,11 @@ class CroCoLFQ(nn.Module):
         # 4. CroCo Cross-Attention Masked Decoder (exact naver/croco names)
         self.mask_token = nn.Parameter(torch.zeros(1, 1, dec_embed_dim))
         self.decoder_embed = nn.Linear(enc_embed_dim, dec_embed_dim, bias=True)
-        # Zero-init absolute 2D pos residual for decoder target patches (starts at exact CroCo behavior!)
+        # Non-zero 2D absolute pos residual for decoder target patches so even 100%-masked
+        # tokens have unique (y, x) coordinates at layer 0 to query the 32 1D LFQ tokens!
         dec_abs_pe = get_2d_sincos_pos_embed(dec_embed_dim, self.patch_embed.grid_size)
         self.register_buffer("dec_abs_sincos", torch.from_numpy(dec_abs_pe).float(), persistent=False)
-        self.dec_abs_pos_scale = nn.Parameter(torch.zeros(1, 1, dec_embed_dim))
+        self.dec_abs_pos_scale = nn.Parameter(torch.full((1, 1, dec_embed_dim), 0.15))
 
         self.dec_blocks = nn.ModuleList([
             CroCoDecoderBlock(
@@ -837,7 +838,7 @@ class CroCoLFQ(nn.Module):
         nn.init.normal_(self.bottleneck_queries, std=0.02)
         nn.init.normal_(self.tok_pos_emb, std=0.02)
         self.apply(self._init_module)
-        nn.init.zeros_(self.dec_abs_pos_scale)
+        nn.init.constant_(self.dec_abs_pos_scale, 0.15)
 
     @staticmethod
     def _init_module(m: nn.Module):
@@ -950,20 +951,33 @@ class CroCoLFQ(nn.Module):
 
     def _decode_from_mem(
         self,
-        feat1: torch.Tensor,
+        feat1: torch.Tensor | None,
         pos1: torch.Tensor,
         masks1: torch.Tensor,
         mem2: torch.Tensor,
         ids_keep: torch.Tensor | None = None,
+        full_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        visf1 = self.decoder_embed(feat1)
-        b, n_vis, c = visf1.shape
+        b = mem2.shape[0]
         n_total = masks1.size(1)
-        if ids_keep is None:
-            ids_keep = masks1.to(torch.int32).argsort(dim=1)[:, :n_vis]
-        # Out-of-place scatter avoids IndexPutBackward0 & compiles cleanly under torch.compile + BF16!
-        f1 = self.mask_token.to(dtype=visf1.dtype).expand(b, n_total, c)
-        f1 = torch.scatter(f1, dim=1, index=ids_keep.unsqueeze(-1).expand(-1, -1, c), src=visf1)
+        c = self.dec_embed_dim
+        if feat1 is None:
+            # Pure 100%-masked decode: zero visible patches, reconstruct strictly from the 32 LFQ tokens!
+            f1 = self.mask_token.to(dtype=mem2.dtype).expand(b, n_total, c)
+        else:
+            visf1 = self.decoder_embed(feat1)
+            n_vis = visf1.shape[1]
+            if ids_keep is None:
+                ids_keep = masks1.to(torch.int32).argsort(dim=1)[:, :n_vis]
+            base_mask = self.mask_token.to(dtype=visf1.dtype)
+            if full_mask is not None:
+                # Zero-leakage per-sample 100% mask in ONE static compiled graph!
+                keep_vis = (~full_mask).to(dtype=visf1.dtype).view(b, 1, 1)
+                src_vis = visf1 * keep_vis + base_mask * (1.0 - keep_vis)
+            else:
+                src_vis = visf1
+            f1 = base_mask.expand(b, n_total, c)
+            f1 = torch.scatter(f1, dim=1, index=ids_keep.unsqueeze(-1).expand(-1, -1, c), src=src_vis)
         if self.dec_pos_embed is not None:
             f1 = f1 + self.dec_pos_embed.unsqueeze(0).to(dtype=f1.dtype)
         if n_total == self.dec_abs_sincos.shape[0]:
@@ -1031,22 +1045,38 @@ class CroCoLFQ(nn.Module):
         target = self.patchify(x1)
         return pred, mask1, target
 
+    @torch.no_grad()
+    def reconstruct_from_tokens_only(self, img2: torch.Tensor, is_normalized: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
+        """Pure 100%-masked reconstruction (ZERO visible target patches): decodes strictly from the 32 LFQ tokens of `img2`."""
+        x2 = img2 if is_normalized else self.preprocess_u8(img2)
+        target_dtype = self.patch_embed.proj.weight.dtype
+        feat2, pos2, _, _ = self._encode_image(x2.to(dtype=target_dtype), do_mask=False)
+        lfq_out = self._quantize_ref_features(feat2)
+        all_masked = torch.ones((x2.size(0), pos2.size(1)), dtype=torch.bool, device=x2.device)
+        pred = self._decode_from_mem(None, pos2, all_masked, lfq_out["mem2"])
+        return pred, self.patchify(x2)
+
     def forward(
         self,
         img1: torch.Tensor,
         img2: torch.Tensor,
         fixed_mask: torch.Tensor | None = None,
+        full_mask: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """
         CroCo Cross-View Completion forward pass through the 32 x 2^12 LFQ bottleneck.
         Args:
-            img1: Target image `[B, 3, S, S]` (ImageNet-normalized; will be 90% masked).
+            img1: Target image `[B, 3, S, S]` (ImageNet-normalized; masked by `mask_ratio`, or 100% masked where `full_mask=True`).
             img2: Reference image `[B, 3, S, S]` (ImageNet-normalized; unmasked -> 32 LFQ tokens).
+            full_mask: Optional `[B]` bool mask; where `True`, target `img1` has ZERO visible patches
+                       so 100% of reconstruction MUST come through the 32 LFQ tokens!
         """
         feat1, pos1, mask1, ids_keep1 = self._encode_image(img1, do_mask=True, fixed_mask=fixed_mask)
         feat2, _, _, _ = self._encode_image(img2, do_mask=False)
         lfq_out = self._quantize_ref_features(feat2)
-        pred = self._decode_from_mem(feat1, pos1, mask1, lfq_out["mem2"], ids_keep=ids_keep1)
+        pred = self._decode_from_mem(feat1, pos1, mask1, lfq_out["mem2"], ids_keep=ids_keep1, full_mask=full_mask)
+        if full_mask is not None:
+            mask1 = mask1 | full_mask.unsqueeze(1)
         target = self.patchify(img1)
         return {
             "pred": pred,
