@@ -120,7 +120,6 @@ def _decode_stream_sample(
     raw_bytes: bytes,
     caption: str,
     crop_size: int,
-    croco_size: int,
     min_side: int,
     tag_shuffle: bool,
     tag_dropout: float,
@@ -131,26 +130,22 @@ def _decode_stream_sample(
                 return None
             rgb = composite_rgb(im)
         u8_crop, pos_map, log_ar = shifted_square_crop_pil(rgb, crop_size=crop_size, token_stride=16)
-        c_img = rgb.resize((croco_size, croco_size), Image.Resampling.BILINEAR, reducing_gap=3.0)
-        u8_croco = torch.from_numpy(np.asarray(c_img, dtype=np.uint8).transpose(2, 0, 1).copy())
         cap = normalize_anima_caption(caption, tag_shuffle=tag_shuffle, tag_dropout=tag_dropout)
-        return u8_crop, pos_map, float(log_ar), u8_croco, cap
+        return u8_crop, pos_map, float(log_ar), cap
     except Exception:
         return None
 
 
 def _collate_stream_batch(items: list, pin_memory: bool = False):
-    crops, poss, ars, crocos, caps = zip(*items)
+    crops, poss, ars, caps = zip(*items)
     u8_crop = torch.stack(crops, dim=0)
     pos = torch.stack(poss, dim=0)
     ar = torch.tensor(ars, dtype=torch.float32).unsqueeze(1)
-    u8_croco = torch.stack(crocos, dim=0)
     if pin_memory:
         u8_crop = u8_crop.pin_memory()
         pos = pos.pin_memory()
         ar = ar.pin_memory()
-        u8_croco = u8_croco.pin_memory()
-    return u8_crop, pos, ar, u8_croco, list(caps)
+    return u8_crop, pos, ar, list(caps)
 
 
 class DanbooruRegStreamLoader:
@@ -300,7 +295,6 @@ class DanbooruRegStreamLoader:
                                             raw,
                                             cap,
                                             self.crop_size,
-                                            self.croco_size,
                                             self.min_side,
                                             self.tag_shuffle,
                                             self.tag_dropout,
@@ -596,9 +590,9 @@ def calibrate_stream_cls_stats(
     vecs: list[np.ndarray] = []
     seen = 0
     for batch in stream_loader:
-        _, _, _, u8_croco_cpu, _ = batch
-        u8_croco = u8_croco_cpu.to(device, non_blocking=(device.type == "cuda"))
-        cls_f32 = croco.encode_cls(u8_croco).cpu().numpy()
+        u8_crop_cpu, _, _, _ = batch
+        u8_crop = u8_crop_cpu.to(device, non_blocking=(device.type == "cuda"))
+        cls_f32 = croco.encode_cls(u8_crop).cpu().numpy()
         vecs.append(cls_f32)
         seen += int(cls_f32.shape[0])
         if seen >= target_samples:
@@ -613,6 +607,7 @@ def calibrate_stream_cls_stats(
         "num_samples": int(arr.shape[0]),
         "cls_dim": int(arr.shape[1]),
         "croco_model": croco_model_name,
+        "croco_input": "shifted_square_crop",
         "calibrated_from": "streaming",
         "cls_mean": [float(v) for v in mean_np.tolist()],
         "cls_std": [float(v) for v in std_np.tolist()],
@@ -750,18 +745,33 @@ def _encode_prompts(
     device: torch.device,
     amp_dtype: torch.dtype,
 ) -> torch.Tensor:
+    # Dynamic longest padding (multiple of 8) + exact zeroing of padding slots and dropped empty prompts:
+    # avoids dumping 150-240 unmasked <|endoftext|> tokens into XUDiT while staying 100% FlashAttention-2 safe.
+    non_empty = [bool(p and p.strip()) for p in prompts]
+    fallback = tokenizer.pad_token or " "
+    safe_prompts = [p if ne else fallback for p, ne in zip(prompts, non_empty)]
     toks = tokenizer(
-        prompts,
-        padding="max_length",
+        safe_prompts,
+        padding="longest",
+        pad_to_multiple_of=8,
         truncation=True,
         max_length=max_len,
         return_tensors="pt",
     )
-    ids = toks.input_ids.to(device)
-    mask = toks.attention_mask.to(device)
+    ids = toks.input_ids.to(device, non_blocking=(device.type == "cuda"))
+    mask = toks.attention_mask.to(device, non_blocking=(device.type == "cuda"))
+    # Ensure every row has >= 1 unmasked token inside Qwen3 causal SDPA (prevents all-masked NaN)
+    qwen_mask = mask.clone()
+    empty_rows = qwen_mask.sum(dim=1) == 0
+    if empty_rows.any():
+        qwen_mask[empty_rows, 0] = 1
     with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda" and amp_dtype != torch.float32)):
-        ctx = te(ids, mask)
-    return ctx
+        ctx = te(ids, qwen_mask)
+    zero_mask = mask.clone()
+    for i, ne in enumerate(non_empty):
+        if not ne:
+            zero_mask[i].zero_()
+    return ctx * zero_mask.unsqueeze(-1).to(dtype=ctx.dtype)
 
 
 @torch.no_grad()
@@ -924,7 +934,7 @@ def parse_args():
     p.add_argument("--danbooru_meta_parquet", type=str, default="")
     p.add_argument("--danbooru_index_dir", type=str, default="/tmp/danbooru2026_anima_index")
     p.add_argument("--danbooru_rating", type=str, default="")
-    p.add_argument("--danbooru_min_score", type=int, default=-999999)
+    p.add_argument("--danbooru_min_score", type=int, default=0, help="Minimum Danbooru score (0 = filter out negative-score posts only)")
     p.add_argument("--danbooru_min_year", type=int, default=0)
     p.add_argument("--min_side", type=int, default=256)
     p.add_argument("--keep_source_cache", action="store_true")
@@ -955,6 +965,8 @@ def parse_args():
     p.add_argument("--mmdit_layers", type=int, default=4)
     p.add_argument("--mmdit_separate_attn", action="store_true", default=True)
     p.add_argument("--no_mmdit_separate_attn", dest="mmdit_separate_attn", action="store_false")
+    p.add_argument("--tread_grid_size", type=int, default=4, help="Stratified TREAD grid size (4 = 4x4 stratified token drop)")
+    p.add_argument("--tread_rate", type=float, default=0.5, help="TREAD dropout ratio during training")
     p.add_argument("--te_layers", type=str, default="10,19,28")
     p.add_argument("--max_ctx_len", type=int, default=256)
 
@@ -1160,6 +1172,8 @@ def main():
         te_layers=te_layers,
         te_num_hidden_layers=int(qwen.config.num_hidden_layers),
         reg_cls_dim=args.cls_dim,
+        tread_grid_size=args.tread_grid_size,
+        tread_rate=args.tread_rate,
     )
 
     use_deep_sup = False
@@ -1259,16 +1273,16 @@ def main():
             for batch in pbar:
                 data_wait_ms = (time.time() - t_data_start) * 1000.0
                 if use_streaming:
-                    u8_crop_cpu, pos_cpu, ar_cpu, u8_croco_cpu, captions = batch
+                    u8_crop_cpu, pos_cpu, ar_cpu, captions = batch
                     b = u8_crop_cpu.size(0)
                     u8_crop_gpu = u8_crop_cpu.to(device, non_blocking=(device.type == "cuda"))
-                    u8_croco_gpu = u8_croco_cpu.to(device, non_blocking=(device.type == "cuda"))
                     pos_gpu = pos_cpu.to(device, dtype=torch.float32, non_blocking=(device.type == "cuda"))
                     ar_gpu = ar_cpu.to(device, dtype=torch.float32, non_blocking=(device.type == "cuda"))
                     assert vae_mean is not None and vae_std is not None and croco is not None
                     with torch.no_grad():
                         latents = encode_eq_sdxl_u8(vae, u8_crop_gpu, vae_mean, vae_std, amp_dtype, sample_mode=args.vae_sample_mode)
-                        raw_cls = croco.encode_cls(u8_croco_gpu)
+                        # Encode exact same 512x512 Shifted Square Crop (GPU antialiased bilinear -> 224x224, zero AR distortion)
+                        raw_cls = croco.encode_cls(u8_crop_gpu)
                 else:
                     z_cpu, pos_cpu, ar_cpu, cls_cpu, captions = batch
                     b = z_cpu.size(0)

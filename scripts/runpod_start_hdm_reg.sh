@@ -51,11 +51,13 @@ fi
     HF_HOME=/data/hf_cache \
     exec python3 -u /data/HDM/scripts/train_hdm_reg.py \
         --danbooru_repo nyanko-devs/danbooru2026 \
+        --danbooru_min_score 0 \
         --danbooru_index_dir /tmp/danbooru2026_anima_index \
         --croco_cache_dir /data/hf_cache/croco \
         --hdm_repo KBlueLeaf/HDM-xut-340M-anime \
         --mmdit_layers 4 \
         --mmdit_separate_attn \
+        --tread_grid_size 4 \
         --te_layers 10,19,28 \
         --crop_size 512 \
         --cls_dim 768 \

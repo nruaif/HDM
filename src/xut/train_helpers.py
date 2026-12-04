@@ -1033,10 +1033,12 @@ def load_hdm_eqsdxl(
     te_layers: list[int] | None = None,
     te_num_hidden_layers: int = 28,
     reg_cls_dim: int = 0,
+    tread_grid_size: int = 4,
+    tread_rate: float | None = None,
 ) -> XUDiT:
     """
     Load native 4ch p=2 `XUDiT` from base `KBlueLeaf/HDM-xut-340M-anime` (or `resume_path`/`init_ckpt_local`)
-    with MMDiT4 + 3-layer Qwen3-0.6B + optional REG CLS (`reg_cls_dim=768`) zero-disruption initialization.
+    with MMDiT4 + 3-layer Qwen3-0.6B + 4x4 Stratified TREAD + optional REG CLS (`reg_cls_dim=768`).
     """
     cfg_path = hf_hub_download(hdm_repo, "transformer/config.json", token=hf_token)
     cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
@@ -1052,6 +1054,13 @@ def load_hdm_eqsdxl(
         cfg["mmdit_separate_attn"] = bool(mmdit_separate_attn)
     if reg_cls_dim > 0:
         cfg["reg_cls_dim"] = int(reg_cls_dim)
+    if cfg.get("tread_config") is not None:
+        tc = dict(cfg["tread_config"])
+        if tread_grid_size is not None and int(tread_grid_size) > 0:
+            tc["grid_size"] = int(tread_grid_size)
+        if tread_rate is not None:
+            tc["dropout_ratio"] = float(tread_rate)
+        cfg["tread_config"] = tc
 
     model = XUDiT(**cfg)
 
@@ -1094,7 +1103,11 @@ def load_hdm_eqsdxl(
     else:
         model.load_state_dict(state_dict, strict=True)
 
-    print(f"Loaded HDM-340M from {src_label} (tot={sum(p.numel() for p in model.parameters()) / 1e6:.2f}M, reg_cls_dim={reg_cls_dim})", flush=True)
+    print(
+        f"Loaded HDM-340M from {src_label} (tot={sum(p.numel() for p in model.parameters()) / 1e6:.2f}M, "
+        f"reg_cls_dim={reg_cls_dim}, tread_grid={model.tread_grid_size})",
+        flush=True,
+    )
     if ctx_msg:
         print(f"  [te] {ctx_msg}", flush=True)
     model.set_grad_ckpt(grad_ckpt)
