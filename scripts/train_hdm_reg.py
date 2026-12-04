@@ -3,12 +3,18 @@ HDM-REG Trainer: Representation Entanglement for Generation (REG, arXiv:2507.014
 adapted to Native EQ-SDXL 4ch HDM-xut-340M (base + MMDiT4 + 3-layer Qwen3-0.6B)
 with CroCo v2 ViT-Base CLS entanglement and `x`-prediction CLS denoising!
 
+Supports TWO data modes seamlessly:
+  1. **Zero-Disk Streaming Mode (default, no `--wds_dir`):**
+     Streams all `nyanko-devs/danbooru2026` shards via HF Xet (async shard prefetch + immediate
+     cleanup + sequential tar streaming + parallel PIL decode/crop) and encodes EQ-SDXL latents
+     (HDM Shifted Square Crop) + CroCo v2 ViT-Base mean-pooled CLS on GPU on-the-fly!
+     Automatically calibrates & saves `<out_dir>/cls_stats.json` on the first 1,024 images (~3s)
+     so `--cls_norm stats` stays 100% stationary across training & auto-resumes.
+  2. **Pre-cached WebDataset Mode (`--wds_dir /data/danbooru_reg_wds`):**
+     Reads pre-cached `.tar` shards produced by `scripts/precache_danbooru_croco_wds.py`
+     via multi-worker `webdataset` (with automatic sequential `tarfile` fallback).
+
 Architecture & Objectives:
-  - Pre-cached WebDataset `.tar` shards (`scripts/precache_danbooru_croco_wds.py`):
-      * `<pid>.latent.npy`     : full-AR normalized EQ-SDXL latent (`float16`, `[4, H/8, W/8]`)
-      * `<pid>.croco_cls.npy`  : mean-pooled CroCo v2 ViT-Base CLS (`float16`, `[768]`)
-      * `<pid>.txt`            : Anima-formatted Danbooru2026 caption
-  - On-the-fly HDM Shifted Square Crop directly in latent space (`[4, 64, 64]` + `pos_map` + `log_ar`).
   - Synchronized linear interpolant (Logit-Normal `t = sigmoid(randn)`):
       * Image latent: `z_t = (1 - t) * z* + t * eps_z` -> velocity prediction `v_z = eps_z - z*`
       * CroCo CLS:    `cls_t = (1 - t) * cls* + t * eps_cls` -> CLEAN `x`-prediction `cls_0_hat ≈ cls*`
@@ -17,9 +23,10 @@ Architecture & Objectives:
       * `z_{t-dt}   = z_t - dt * v_z`
       * `cls_{t-dt} = (1 - dt/t) * cls_t + (dt/t) * cls_0_hat` (exact ODE Euler step for `x`-pred)
 
-Usage:
+Usage (Zero-Disk Streaming — recommended for full Danbooru2026):
     python3 -u scripts/train_hdm_reg.py \
-        --wds_dir /data/danbooru_reg_wds \
+        --danbooru_repo nyanko-devs/danbooru2026 \
+        --danbooru_index_dir /tmp/danbooru2026_anima_index \
         --mmdit_layers 4 \
         --mmdit_separate_attn \
         --te_layers 10,19,28 \
@@ -37,10 +44,13 @@ import io
 import json
 import math
 import os
+import queue
 import random
 import sys
 import tarfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -54,7 +64,6 @@ import torch.nn.functional as F
 from diffusers import AutoencoderKL
 from huggingface_hub.utils import get_token
 from PIL import Image, ImageDraw
-from safetensors.torch import save_file
 from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 from tqdm import tqdm
 from transformers import AutoTokenizer, Qwen3Model
@@ -63,14 +72,24 @@ import xut.env
 xut.env.TORCH_COMPILE = False
 from xut.modules.axial_rope import make_axial_pos_no_cache
 from xut.train_helpers import (
+    CROCO_V2_BASE_URLS,
+    POST_ID_RE,
     VAL_NEG_PROMPT,
+    CompactDanbooruIndex,
+    CroCoV2Encoder,
     MultiLayerTextEncoder,
     atomic_save_safetensors,
     build_mup_optimizer,
     cast_state_dict_floating,
     clean_state_dict,
+    cleanup_cached_tar,
+    composite_rgb,
     decode_eq_sdxl,
+    download_croco_v2_base,
+    download_tar_xet,
+    encode_eq_sdxl_u8,
     get_eq_sdxl_stats,
+    list_danbooru_shards,
     list_local_tar_shards,
     load_hdm_eqsdxl,
     load_val_prompts,
@@ -78,7 +97,10 @@ from xut.train_helpers import (
     parse_te_layers,
     prune_old_checkpoints,
     shifted_square_crop_latent,
+    shifted_square_crop_pil,
 )
+
+Image.MAX_IMAGE_PIXELS = 200_000_000
 
 try:
     import webdataset as wds
@@ -92,7 +114,270 @@ except ImportError:
 
 
 # ---------------------------------------------------------------------------
-# 1. Pre-cached WebDataset Pipeline (with Seamless Sequential Tar Fallback)
+# 1A. Zero-Disk Streaming Danbooru2026 Loader (Async Xet Prefetch + Parallel Decode)
+# ---------------------------------------------------------------------------
+def _decode_stream_sample(
+    raw_bytes: bytes,
+    caption: str,
+    crop_size: int,
+    croco_size: int,
+    min_side: int,
+    tag_shuffle: bool,
+    tag_dropout: float,
+):
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as im:
+            if min(im.size) < min_side:
+                return None
+            rgb = composite_rgb(im)
+        u8_crop, pos_map, log_ar = shifted_square_crop_pil(rgb, crop_size=crop_size, token_stride=16)
+        c_img = rgb.resize((croco_size, croco_size), Image.Resampling.BILINEAR, reducing_gap=3.0)
+        u8_croco = torch.from_numpy(np.asarray(c_img, dtype=np.uint8).transpose(2, 0, 1).copy())
+        cap = normalize_anima_caption(caption, tag_shuffle=tag_shuffle, tag_dropout=tag_dropout)
+        return u8_crop, pos_map, float(log_ar), u8_croco, cap
+    except Exception:
+        return None
+
+
+def _collate_stream_batch(items: list, pin_memory: bool = False):
+    crops, poss, ars, crocos, caps = zip(*items)
+    u8_crop = torch.stack(crops, dim=0)
+    pos = torch.stack(poss, dim=0)
+    ar = torch.tensor(ars, dtype=torch.float32).unsqueeze(1)
+    u8_croco = torch.stack(crocos, dim=0)
+    if pin_memory:
+        u8_crop = u8_crop.pin_memory()
+        pos = pos.pin_memory()
+        ar = ar.pin_memory()
+        u8_croco = u8_croco.pin_memory()
+    return u8_crop, pos, ar, u8_croco, list(caps)
+
+
+class DanbooruRegStreamLoader:
+    """
+    Zero-disk sequential tar streaming loader for `nyanko-devs/danbooru2026` (or local tars):
+      - Async background shard pre-download (`queue(1)`) + immediate cleanup after consumption.
+      - Sequential `tarfile.open(..., "r|", bufsize=1MB)` + `ThreadPoolExecutor` PIL decode/crop.
+      - Bounded reservoir shuffle buffer + pre-collated pinned CPU batches ready for GPU VAE + CroCo.
+    """
+
+    def __init__(
+        self,
+        source_shards: list[str],
+        use_local: bool,
+        danbooru_repo: str,
+        hf_token: str | None,
+        index: CompactDanbooruIndex,
+        batch_size: int = 16,
+        crop_size: int = 512,
+        croco_size: int = 224,
+        min_side: int = 256,
+        decode_workers: int = 8,
+        shuffle_buf: int = 256,
+        tag_shuffle: bool = True,
+        tag_dropout: float = 0.1,
+        pin_memory: bool = True,
+        keep_source_cache: bool = False,
+        seed: int = 42,
+    ):
+        self.shards = list(source_shards)
+        random.Random(seed).shuffle(self.shards)
+        self.use_local = bool(use_local)
+        self.danbooru_repo = danbooru_repo
+        self.hf_token = hf_token
+        self.index = index
+        self.batch_size = int(batch_size)
+        self.crop_size = int(crop_size)
+        self.croco_size = int(croco_size)
+        self.min_side = int(min_side)
+        self.decode_workers = max(1, int(decode_workers))
+        self.shuffle_buf = max(self.batch_size * 2, int(shuffle_buf))
+        self.tag_shuffle = bool(tag_shuffle)
+        self.tag_dropout = float(tag_dropout)
+        self.pin_memory = bool(pin_memory)
+        self.keep_source_cache = bool(keep_source_cache)
+        self.seed = int(seed)
+
+    def __iter__(self):
+        stop_evt = threading.Event()
+        dl_q: queue.Queue = queue.Queue(maxsize=1)
+        batch_q: queue.Queue = queue.Queue(maxsize=4)
+
+        def _put_safe(q: queue.Queue, item):
+            while not stop_evt.is_set():
+                try:
+                    q.put(item, timeout=0.25)
+                    return True
+                except queue.Full:
+                    continue
+            return False
+
+        def _downloader():
+            try:
+                for shard_ref in self.shards:
+                    if stop_evt.is_set():
+                        break
+                    if self.use_local:
+                        if not _put_safe(dl_q, (shard_ref, False)):
+                            break
+                    else:
+                        local_p = download_tar_xet(self.danbooru_repo, shard_ref, self.hf_token)
+                        if not _put_safe(dl_q, (local_p, not self.keep_source_cache)):
+                            if not self.keep_source_cache:
+                                cleanup_cached_tar(local_p)
+                            break
+            except BaseException as exc:
+                _put_safe(dl_q, exc)
+            finally:
+                while True:
+                    try:
+                        dl_q.put(None, timeout=0.25)
+                        break
+                    except queue.Full:
+                        if stop_evt.is_set():
+                            try:
+                                dl_q.get_nowait()
+                            except queue.Empty:
+                                pass
+
+        def _producer():
+            rng = random.Random(self.seed + 1337)
+            reservoir: list = []
+            cur_batch: list = []
+
+            def _push_decoded(sample):
+                nonlocal cur_batch
+                if sample is None:
+                    return True
+                if len(reservoir) < self.shuffle_buf:
+                    reservoir.append(sample)
+                    return True
+                idx_r = rng.randrange(len(reservoir))
+                out_sample = reservoir[idx_r]
+                reservoir[idx_r] = sample
+                cur_batch.append(out_sample)
+                if len(cur_batch) >= self.batch_size:
+                    coll = _collate_stream_batch(cur_batch, pin_memory=self.pin_memory)
+                    cur_batch = []
+                    return _put_safe(batch_q, coll)
+                return True
+
+            try:
+                with ThreadPoolExecutor(max_workers=self.decode_workers) as pool:
+                    max_in_flight = max(self.batch_size * 4, self.decode_workers * 8)
+                    while not stop_evt.is_set():
+                        item = dl_q.get()
+                        if item is None:
+                            break
+                        if isinstance(item, BaseException):
+                            _put_safe(batch_q, item)
+                            return
+                        local_tar, should_cleanup = item
+                        in_flight = []
+                        try:
+                            with tarfile.open(local_tar, "r|", bufsize=1024 * 1024) as tf:
+                                for m in tf:
+                                    if stop_evt.is_set():
+                                        break
+                                    if not m.isfile():
+                                        continue
+                                    low = m.name.lower()
+                                    if not low.endswith((".webp", ".jpg", ".jpeg", ".png")):
+                                        continue
+                                    pm = POST_ID_RE.search(Path(m.name).stem)
+                                    if not pm:
+                                        continue
+                                    cap = self.index.get(int(pm.group(1)))
+                                    if not cap:
+                                        continue
+                                    fobj = tf.extractfile(m)
+                                    if fobj is None:
+                                        continue
+                                    raw = fobj.read()
+                                    in_flight.append(
+                                        pool.submit(
+                                            _decode_stream_sample,
+                                            raw,
+                                            cap,
+                                            self.crop_size,
+                                            self.croco_size,
+                                            self.min_side,
+                                            self.tag_shuffle,
+                                            self.tag_dropout,
+                                        )
+                                    )
+                                    if len(in_flight) >= max_in_flight:
+                                        for fut in in_flight:
+                                            if not _push_decoded(fut.result()):
+                                                break
+                                        in_flight.clear()
+                                        if stop_evt.is_set():
+                                            break
+
+                            for fut in in_flight:
+                                if stop_evt.is_set():
+                                    break
+                                if not _push_decoded(fut.result()):
+                                    break
+                            in_flight.clear()
+                        except Exception as e:
+                            print(f"[warn] Error streaming shard {local_tar}: {e}", flush=True)
+                        finally:
+                            if should_cleanup:
+                                cleanup_cached_tar(local_tar)
+
+                # Drain remaining reservoir into full batches
+                rng.shuffle(reservoir)
+                for s_rem in reservoir:
+                    if stop_evt.is_set():
+                        break
+                    cur_batch.append(s_rem)
+                    if len(cur_batch) >= self.batch_size:
+                        coll = _collate_stream_batch(cur_batch, pin_memory=self.pin_memory)
+                        cur_batch = []
+                        if not _put_safe(batch_q, coll):
+                            break
+            except BaseException as exc:
+                _put_safe(batch_q, exc)
+            finally:
+                while True:
+                    try:
+                        batch_q.put(None, timeout=0.25)
+                        break
+                    except queue.Full:
+                        if stop_evt.is_set():
+                            try:
+                                batch_q.get_nowait()
+                            except queue.Empty:
+                                pass
+
+        t_dl = threading.Thread(target=_downloader, daemon=True)
+        t_prod = threading.Thread(target=_producer, daemon=True)
+        t_dl.start()
+        t_prod.start()
+        try:
+            while True:
+                batch = batch_q.get()
+                if batch is None:
+                    break
+                if isinstance(batch, BaseException):
+                    raise batch
+                yield batch
+        finally:
+            stop_evt.set()
+            # Drain queues briefly so worker threads exit promptly
+            for q_drain in (batch_q, dl_q):
+                try:
+                    while True:
+                        q_drain.get_nowait()
+                except queue.Empty:
+                    pass
+            t_prod.join(timeout=5.0)
+            t_dl.join(timeout=5.0)
+
+
+# ---------------------------------------------------------------------------
+# 1B. Pre-cached WebDataset Pipeline (with Seamless Sequential Tar Fallback)
 # ---------------------------------------------------------------------------
 class _WdsRegDecoder:
     """Pickle-safe decoder: WebDataset sample dict -> (z_crop, pos_map, log_ar, croco_cls, caption)."""
@@ -270,7 +555,7 @@ def build_reg_dataloader(
 
 
 # ---------------------------------------------------------------------------
-# 2. CLS Target Normalization & Exact Joint (Velocity z, x-pred CLS) Sampler
+# 2. CLS Target Normalization, Streaming Calibration & Joint x-pred Sampler
 # ---------------------------------------------------------------------------
 def load_cls_stats(
     stats_json: Path,
@@ -282,8 +567,7 @@ def load_cls_stats(
         return None, None, {}
     if not stats_json.is_file():
         raise FileNotFoundError(
-            f"--cls_norm stats requires {stats_json} (generated by scripts/precache_danbooru_croco_wds.py). "
-            f"Pass --stats_json <path> or use --cls_norm layernorm."
+            f"--cls_norm stats requires {stats_json}. Pass --stats_json <path> or use --cls_norm layernorm."
         )
     data = json.loads(stats_json.read_text(encoding="utf-8"))
     mean = torch.tensor(data["cls_mean"], dtype=torch.float32, device=device).view(1, -1)
@@ -292,6 +576,60 @@ def load_cls_stats(
         f"Stats dim mismatch: {mean.size(1)} vs expected {expected_dim}"
     )
     return mean, std, data
+
+
+@torch.no_grad()
+def calibrate_stream_cls_stats(
+    stream_loader: DanbooruRegStreamLoader,
+    croco: CroCoV2Encoder,
+    target_samples: int,
+    save_path: Path,
+    device: torch.device,
+    croco_model_name: str = "",
+) -> tuple[torch.Tensor, torch.Tensor, dict]:
+    """
+    Quickly calibrate per-channel CroCo v2 CLS `mean` & `std` on the first `target_samples`
+    real streamed images (~3-4s on GPU) and atomically persist `<out_dir>/cls_stats.json`
+    so resumed runs reuse the exact same stationary normalization!
+    """
+    t0 = time.time()
+    vecs: list[np.ndarray] = []
+    seen = 0
+    for batch in stream_loader:
+        _, _, _, u8_croco_cpu, _ = batch
+        u8_croco = u8_croco_cpu.to(device, non_blocking=(device.type == "cuda"))
+        cls_f32 = croco.encode_cls(u8_croco).cpu().numpy()
+        vecs.append(cls_f32)
+        seen += int(cls_f32.shape[0])
+        if seen >= target_samples:
+            break
+
+    assert vecs, "Calibration stream yielded 0 images!"
+    arr = np.concatenate(vecs, axis=0)[:target_samples].astype(np.float64)
+    mean_np = arr.mean(axis=0)
+    std_np = np.maximum(arr.std(axis=0, ddof=1 if arr.shape[0] > 1 else 0), 1e-5)
+
+    meta = {
+        "num_samples": int(arr.shape[0]),
+        "cls_dim": int(arr.shape[1]),
+        "croco_model": croco_model_name,
+        "calibrated_from": "streaming",
+        "cls_mean": [float(v) for v in mean_np.tolist()],
+        "cls_std": [float(v) for v in std_np.tolist()],
+    }
+    save_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = save_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    os.replace(tmp, save_path)
+
+    print(
+        f"[reg] Calibrated CroCo CLS stats on {arr.shape[0]} streamed images in {time.time() - t0:.1f}s "
+        f"(mean_std={float(std_np.mean()):.4f}) -> {save_path}",
+        flush=True,
+    )
+    mean_t = torch.tensor(mean_np, dtype=torch.float32, device=device).view(1, -1)
+    std_t = torch.tensor(std_np, dtype=torch.float32, device=device).view(1, -1)
+    return mean_t, std_t, meta
 
 
 def normalize_cls_target(
@@ -439,12 +777,13 @@ def run_reg_validation(
     device: torch.device,
     amp_dtype: torch.dtype,
     wb_run=None,
+    offload_vae: bool = True,
 ) -> dict[str, float]:
     model.eval()
     t0 = time.time()
 
-    # Move VAE to GPU only during validation to save VRAM during training
-    vae.to(device)
+    if offload_vae:
+        vae.to(device)
     vae_mean, vae_std = get_eq_sdxl_stats(vae, device, amp_dtype)
 
     n_p = len(prompts)
@@ -480,7 +819,6 @@ def run_reg_validation(
     sq_path = out_dir / f"val_step_{global_step:06d}_grid.jpg"
     grid_sq.save(sq_path, quality=92)
 
-    # Multi-AR generalization check (using first 4 real Danbooru prompts)
     ar_specs = [(512, 768), (768, 512), (512, 512), (672, 512)]
     ar_imgs: list[Image.Image] = []
     ar_labels: list[str] = []
@@ -508,7 +846,7 @@ def run_reg_validation(
     ar_path = out_dir / f"val_step_{global_step:06d}_ar_grid.jpg"
     grid_ar.save(ar_path, quality=92)
 
-    if device.type == "cuda":
+    if offload_vae and device.type == "cuda":
         vae.to("cpu")
         torch.cuda.empty_cache()
 
@@ -578,13 +916,24 @@ def save_reg_checkpoint(
 def parse_args():
     p = argparse.ArgumentParser(description="HDM-REG Trainer (Base HDM + MMDiT4 + 3-layer Qwen3 + CroCo v2 CLS x-prediction)")
 
-    # Dataset
-    p.add_argument("--wds_dir", type=str, required=True, help="Directory with pre-cached Danbooru REG WebDataset .tar shards")
-    p.add_argument("--stats_json", type=str, default="", help="Path to dataset_stats.json (default: <wds_dir>/dataset_stats.json)")
+    # Dataset mode: omit --wds_dir for zero-disk Danbooru2026 streaming (default), OR pass --wds_dir for pre-cached shards
+    p.add_argument("--wds_dir", type=str, default="", help="Optional pre-cached WDS shard dir (empty = zero-disk Danbooru2026 streaming)")
+    p.add_argument("--stats_json", type=str, default="", help="Optional CLS stats JSON (default: <wds_dir>/dataset_stats.json or <out_dir>/cls_stats.json)")
+    p.add_argument("--danbooru_repo", type=str, default="nyanko-devs/danbooru2026")
+    p.add_argument("--danbooru_local_dir", type=str, default="", help="Optional local dir of raw Danbooru .tar shards (streaming mode)")
+    p.add_argument("--danbooru_meta_parquet", type=str, default="")
+    p.add_argument("--danbooru_index_dir", type=str, default="/tmp/danbooru2026_anima_index")
+    p.add_argument("--danbooru_rating", type=str, default="")
+    p.add_argument("--danbooru_min_score", type=int, default=-999999)
+    p.add_argument("--danbooru_min_year", type=int, default=0)
+    p.add_argument("--min_side", type=int, default=256)
+    p.add_argument("--keep_source_cache", action="store_true")
+
     p.add_argument("--start_shard", type=int, default=0)
-    p.add_argument("--num_shards", type=int, default=0, help="0 = use all shards in --wds_dir")
-    p.add_argument("--num_workers", type=int, default=4)
-    p.add_argument("--shuffle_buf", type=int, default=1024)
+    p.add_argument("--num_shards", type=int, default=0, help="0 = use all shards")
+    p.add_argument("--num_workers", type=int, default=4, help="DataLoader workers (WDS mode)")
+    p.add_argument("--decode_workers", type=int, default=8, help="Parallel PIL decode/crop threads (streaming mode)")
+    p.add_argument("--shuffle_buf", type=int, default=256)
     p.add_argument("--no_tag_shuffle", action="store_true")
     p.add_argument("--tag_dropout", type=float, default=0.1)
     p.add_argument("--cond_drop_prob", type=float, default=0.1, help="CFG empty-prompt dropout probability")
@@ -594,6 +943,11 @@ def parse_args():
     p.add_argument("--hdm_repo", type=str, default="KBlueLeaf/HDM-xut-340M-anime")
     p.add_argument("--te_repo", type=str, default="Qwen/Qwen3-0.6B-Base")
     p.add_argument("--vae_repo", type=str, default="KBlueLeaf/EQ-SDXL-VAE")
+    p.add_argument("--vae_sample_mode", type=str, default="sample", choices=["sample", "mode"])
+    p.add_argument("--croco_model", type=str, default="CroCo_V2_ViTBase_SmallDecoder.pth", choices=list(CROCO_V2_BASE_URLS.keys()))
+    p.add_argument("--croco_ckpt", type=str, default="", help="Optional local CroCo v2 .pth path (streaming mode)")
+    p.add_argument("--croco_cache_dir", type=str, default="/data/hf_cache/croco")
+
     p.add_argument("--init_ckpt_local", type=str, default="", help="Optional local safetensors init (overrides base HF download)")
     p.add_argument("--resume", type=str, default="", help="Resume checkpoint safetensors")
     p.add_argument("--start_epoch", type=int, default=1)
@@ -607,6 +961,7 @@ def parse_args():
     # REG CLS x-prediction settings
     p.add_argument("--cls_dim", type=int, default=768)
     p.add_argument("--cls_norm", type=str, default="stats", choices=["stats", "layernorm", "none"])
+    p.add_argument("--cls_calib_samples", type=int, default=1024, help="Streamed samples for 1-time CLS stats calibration")
     p.add_argument("--cls_loss_weight", type=float, default=0.05, help="Weight on CLS x-prediction MSE loss")
     p.add_argument("--cls_lr", type=float, default=1e-4, help="LR for reg_cls_* modules (0 = standard muP)")
 
@@ -627,7 +982,7 @@ def parse_args():
     p.add_argument("--no_cautious_wd", action="store_true")
     p.add_argument("--dtype", type=str, default="bf16", choices=["bf16", "fp16", "fp32"])
     p.add_argument("--grad_ckpt", type=str, default="none", choices=["none", "half", "full"])
-    p.add_argument("--compile", action="store_true", help="Compile XUDiT transformer blocks")
+    p.add_argument("--compile", action="store_true", help="Compile XUDiT blocks (and VAE/CroCo encoders in streaming mode)")
     p.add_argument("--activation_memory_budget", type=float, default=None)
     p.add_argument("--seed", type=int, default=42)
 
@@ -663,7 +1018,7 @@ def main():
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    wds_dir = Path(args.wds_dir)
+    use_streaming = not bool(args.wds_dir.strip())
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     amp_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[args.dtype]
@@ -679,30 +1034,54 @@ def main():
     grad_ckpt_val = {"none": False, "half": "half", "full": True}[args.grad_ckpt]
     hf_token = get_token()
 
-    # 1. Discover pre-cached WebDataset shards & CLS stats
-    shard_paths = list_local_tar_shards(wds_dir, args.start_shard, args.num_shards)
-    assert shard_paths, f"No pre-cached .tar shards found in {wds_dir}!"
-    stats_path = Path(args.stats_json) if args.stats_json else (wds_dir / "dataset_stats.json")
-    cls_mean, cls_std, stats_meta = load_cls_stats(stats_path, args.cls_norm, args.cls_dim, device)
-    print(
-        f"[data] Found {len(shard_paths)} pre-cached WDS shard(s) in {wds_dir} "
-        f"(backend={'webdataset' if wds is not None else 'tarfile'}, cls_norm={args.cls_norm}, "
-        f"cached_samples={stats_meta.get('num_samples', 'n/a')})",
-        flush=True,
-    )
+    # 1. Setup data source (Zero-disk Danbooru2026 streaming OR pre-cached WDS)
+    danbooru_index: CompactDanbooruIndex | None = None
+    croco: CroCoV2Encoder | None = None
+    use_local_tars = False
+    wds_dir: Path | None = None
 
-    # Validation prompts: explicit file > auto-extracted <wds_dir>/val_prompts.txt > real Danbooru default VAL_PROMPTS
+    if use_streaming:
+        local_tars = list_local_tar_shards(args.danbooru_local_dir, args.start_shard, args.num_shards) if args.danbooru_local_dir else []
+        use_local_tars = len(local_tars) > 0
+        shard_paths = local_tars if use_local_tars else list_danbooru_shards(
+            args.danbooru_repo, args.start_shard, args.num_shards, hf_token
+        )
+        print(
+            f"[data] Mode: ZERO-DISK STREAMING from {'LOCAL ' + args.danbooru_local_dir if use_local_tars else args.danbooru_repo} "
+            f"({len(shard_paths)} shards, decode_workers={args.decode_workers}, cls_norm={args.cls_norm})",
+            flush=True,
+        )
+        danbooru_index = CompactDanbooruIndex.load_or_build(
+            Path(args.danbooru_index_dir),
+            danbooru_repo=args.danbooru_repo,
+            meta_parquet=args.danbooru_meta_parquet,
+            rating_filter=args.danbooru_rating,
+            min_score=args.danbooru_min_score,
+            min_year=args.danbooru_min_year,
+            hf_token=hf_token,
+        )
+    else:
+        wds_dir = Path(args.wds_dir)
+        shard_paths = list_local_tar_shards(wds_dir, args.start_shard, args.num_shards)
+        assert shard_paths, f"No pre-cached .tar shards found in {wds_dir}!"
+        print(
+            f"[data] Mode: PRE-CACHED WDS ({len(shard_paths)} shards in {wds_dir}, "
+            f"backend={'webdataset' if wds is not None else 'tarfile'}, cls_norm={args.cls_norm})",
+            flush=True,
+        )
+
+    # Validation prompts: explicit file > <wds_dir>/val_prompts.txt > built-in 12 real Danbooru2026 prompts
     prompts_file = args.val_prompts_file
-    if not prompts_file and (wds_dir / "val_prompts.txt").is_file():
+    if not prompts_file and wds_dir is not None and (wds_dir / "val_prompts.txt").is_file():
         prompts_file = str(wds_dir / "val_prompts.txt")
     val_prompts = load_val_prompts(prompts_file, num_prompts=args.val_num_prompts)
     print(
-        f"[val] Loaded {len(val_prompts)} real Danbooru validation prompt(s) "
-        f"({'from ' + prompts_file if prompts_file else 'built-in Danbooru2026 defaults'})",
+        f"[val] Loaded {len(val_prompts)} real Danbooru2026 validation prompt(s) "
+        f"({'from ' + prompts_file if prompts_file else 'built-in real Danbooru2026 prompts'})",
         flush=True,
     )
 
-    # 2. Load frozen Qwen3-0.6B multi-layer TE & CPU-staged EQ-SDXL-VAE (GPU only during val)
+    # 2. Load frozen Qwen3-0.6B TE, EQ-SDXL-VAE, and (in streaming mode) CroCo v2 ViT-Base Encoder
     print(f"[te] Loading {args.te_repo} (layers={args.te_layers})...", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(args.te_repo, token=hf_token)
     if tokenizer.pad_token is None:
@@ -713,11 +1092,62 @@ def main():
     te = MultiLayerTextEncoder(qwen, te_layers).to(device).eval()
     te.requires_grad_(False)
 
-    print(f"[vae] Staging {args.vae_repo} on CPU for periodic validation...", flush=True)
     vae = AutoencoderKL.from_pretrained(args.vae_repo, torch_dtype=amp_dtype, token=hf_token).eval()
     vae.requires_grad_(False)
+    vae_mean: torch.Tensor | None = None
+    vae_std: torch.Tensor | None = None
 
-    # 3. Load base HDM-xut-340M + MMDiT4 + 3-layer TE + REG CLS x-prediction modules
+    if use_streaming:
+        vae = vae.to(device)
+        vae_mean, vae_std = get_eq_sdxl_stats(vae, device, amp_dtype)
+        croco_ckpt = Path(args.croco_ckpt) if args.croco_ckpt else download_croco_v2_base(args.croco_cache_dir, args.croco_model)
+        print(f"[croco] Loading frozen CroCoV2Encoder from {croco_ckpt}...", flush=True)
+        croco = CroCoV2Encoder(img_size=224, patch_size=16, embed_dim=args.cls_dim, depth=12, num_heads=12)
+        croco.load_croco_checkpoint(croco_ckpt)
+        croco = croco.to(device=device, dtype=amp_dtype).eval()
+        croco.requires_grad_(False)
+        if args.compile and device.type == "cuda":
+            vae.encoder = torch.compile(vae.encoder, mode="default")
+            for i in range(len(croco.enc_blocks)):
+                croco.enc_blocks[i] = torch.compile(croco.enc_blocks[i], mode="default")
+            print("[compile] Compiled VAE encoder + CroCoV2Encoder blocks for streaming.", flush=True)
+    else:
+        print(f"[vae] Staged {args.vae_repo} on CPU (moved to GPU only during validation).", flush=True)
+
+    # 3. Load or calibrate CLS standardization stats
+    if use_streaming:
+        stats_path = Path(args.stats_json) if args.stats_json else (out_dir / "cls_stats.json")
+        if args.cls_norm == "stats" and not stats_path.is_file():
+            assert danbooru_index is not None and croco is not None
+            calib_loader = DanbooruRegStreamLoader(
+                source_shards=shard_paths,
+                use_local=use_local_tars,
+                danbooru_repo=args.danbooru_repo,
+                hf_token=hf_token,
+                index=danbooru_index,
+                batch_size=args.batch_size,
+                crop_size=args.crop_size,
+                croco_size=croco.img_size,
+                min_side=args.min_side,
+                decode_workers=args.decode_workers,
+                shuffle_buf=args.batch_size * 4,
+                tag_shuffle=False,
+                tag_dropout=0.0,
+                pin_memory=(device.type == "cuda"),
+                keep_source_cache=args.keep_source_cache,
+                seed=args.seed + 77777,
+            )
+            cls_mean, cls_std, stats_meta = calibrate_stream_cls_stats(
+                calib_loader, croco, args.cls_calib_samples, stats_path, device, croco_model_name=args.croco_model
+            )
+        else:
+            cls_mean, cls_std, stats_meta = load_cls_stats(stats_path, args.cls_norm, args.cls_dim, device)
+    else:
+        assert wds_dir is not None
+        stats_path = Path(args.stats_json) if args.stats_json else (wds_dir / "dataset_stats.json")
+        cls_mean, cls_std, stats_meta = load_cls_stats(stats_path, args.cls_norm, args.cls_dim, device)
+
+    # 4. Load base HDM-xut-340M + MMDiT4 + 3-layer TE + REG CLS x-prediction modules
     model = load_hdm_eqsdxl(
         hdm_repo=args.hdm_repo,
         device=device,
@@ -754,20 +1184,28 @@ def main():
     base_group_lrs = [g["lr"] for g in optimizer.param_groups]
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and amp_dtype == torch.float16))
 
-    # 4. Optional W&B
+    # 5. Optional W&B
     wb_run = None
     if args.wandb_project and wandb is not None:
         wb_run = wandb.init(
             project=args.wandb_project,
             name=args.wandb_run_name or None,
-            config={**vars(args), "te_layers_parsed": te_layers, "num_shards_found": len(shard_paths)},
+            config={
+                **vars(args),
+                "mode": "streaming" if use_streaming else "wds_precached",
+                "te_layers_parsed": te_layers,
+                "num_shards_found": len(shard_paths),
+            },
         )
 
     global_step = int(args.start_step)
     if args.val_on_start:
-        run_reg_validation(model, te, tokenizer, vae, val_prompts, out_dir, global_step, args, device, amp_dtype, wb_run)
+        run_reg_validation(
+            model, te, tokenizer, vae, val_prompts, out_dir, global_step, args, device, amp_dtype, wb_run,
+            offload_vae=(not use_streaming),
+        )
 
-    # 5. Training Loop
+    # 6. Training Loop
     model.train()
     use_amp = device.type == "cuda" and amp_dtype != torch.float32
     last_val_t = time.time()
@@ -778,176 +1216,215 @@ def main():
     micro_step = 0
     optimizer.zero_grad(set_to_none=True)
 
-    for epoch in range(args.start_epoch, args.epochs + 1):
-        loader = build_reg_dataloader(
-            shard_paths=shard_paths,
-            batch_size=args.batch_size,
-            crop_size=args.crop_size,
-            num_workers=args.num_workers,
-            shuffle_buf=args.shuffle_buf,
-            tag_shuffle=(not args.no_tag_shuffle),
-            tag_dropout=args.tag_dropout,
-            pin_memory=(device.type == "cuda"),
-            seed=args.seed + epoch * 997,
-        )
-
-        pbar = tqdm(loader, desc=f"HDM-REG Ep {epoch}/{args.epochs}", dynamic_ncols=True)
-        t_data_start = time.time()
-        t_win_start = time.time()
-        imgs_in_win = 0
-
-        for batch in pbar:
-            data_wait_ms = (time.time() - t_data_start) * 1000.0
-            z_cpu, pos_cpu, ar_cpu, cls_cpu, captions = batch
-            b = z_cpu.size(0)
-
-            # CFG caption dropout
-            if args.cond_drop_prob > 0.0:
-                captions = ["" if random.random() < args.cond_drop_prob else c for c in captions]
-
-            latents = z_cpu.to(device, dtype=torch.float32, non_blocking=True)
-            pos_gpu = pos_cpu.to(device, dtype=torch.float32, non_blocking=True)
-            ar_gpu = ar_cpu.to(device, dtype=torch.float32, non_blocking=True)
-            raw_cls = cls_cpu.to(device, dtype=torch.float32, non_blocking=True)
-            cls_star = normalize_cls_target(raw_cls, args.cls_norm, cls_mean, cls_std)
-
-            with torch.no_grad():
-                ctx = _encode_prompts(te, tokenizer, captions, args.max_ctx_len, device, amp_dtype)
-
-            # Synchronized Logit-Normal(0, 1) linear interpolant
-            t = torch.sigmoid(torch.randn((b, 1, 1, 1), device=device, dtype=torch.float32))
-            t_1d = t.view(b, 1)
-
-            noise_z = torch.randn_like(latents)
-            noisy_z = t * noise_z + (1.0 - t) * latents
-            target_z = noise_z - latents  # image velocity objective
-
-            noise_cls = torch.randn_like(cls_star)
-            noisy_cls = t_1d * noise_cls + (1.0 - t_1d) * cls_star  # CLS x-prediction objective
-
-            if args.loop > 1 and not args.no_xsa and args.xsa_warmup_steps > 0:
-                xsa_a = min(1.0, float(global_step) / float(args.xsa_warmup_steps))
-                model.set_xsa_alpha(xsa_a)
-
-            with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
-                pred_z, pred_cls = model(
-                    noisy_z,
-                    t.view(b),
-                    ctx=ctx,
-                    pos_map=pos_gpu,
-                    addon_info=ar_gpu,
-                    reg_cls=noisy_cls,
-                    return_loop_preds=use_deep_sup,
+    try:
+        for epoch in range(args.start_epoch, args.epochs + 1):
+            if use_streaming:
+                assert danbooru_index is not None and croco is not None
+                loader = DanbooruRegStreamLoader(
+                    source_shards=shard_paths,
+                    use_local=use_local_tars,
+                    danbooru_repo=args.danbooru_repo,
+                    hf_token=hf_token,
+                    index=danbooru_index,
+                    batch_size=args.batch_size,
+                    crop_size=args.crop_size,
+                    croco_size=croco.img_size,
+                    min_side=args.min_side,
+                    decode_workers=args.decode_workers,
+                    shuffle_buf=args.shuffle_buf,
+                    tag_shuffle=(not args.no_tag_shuffle),
+                    tag_dropout=args.tag_dropout,
+                    pin_memory=(device.type == "cuda"),
+                    keep_source_cache=args.keep_source_cache,
+                    seed=args.seed + epoch * 997,
                 )
-
-                if use_deep_sup:
-                    n_l = len(pred_z)
-                    w_sum = float(n_l * (n_l + 1) // 2)
-                    fm_loss = sum(((r + 1) / w_sum) * F.mse_loss(pred_z[r].float(), target_z) for r in range(n_l))
-                    cls_loss = sum(((r + 1) / w_sum) * F.mse_loss(pred_cls[r].float(), cls_star) for r in range(n_l))
-                    last_cls_pred = pred_cls[-1].detach().float()
-                else:
-                    fm_loss = F.mse_loss(pred_z.float(), target_z)
-                    cls_loss = F.mse_loss(pred_cls.float(), cls_star)
-                    last_cls_pred = pred_cls.detach().float()
-
-                loss = fm_loss + float(args.cls_loss_weight) * cls_loss
-                loss_scaled = loss / float(args.grad_accum)
-
-            if scaler.is_enabled():
-                scaler.scale(loss_scaled).backward()
             else:
-                loss_scaled.backward()
-
-            micro_step += 1
-            imgs_in_win += b
-
-            if micro_step % args.grad_accum == 0:
-                global_step += 1
-                # Linear warmup
-                if args.warmup_steps > 0 and global_step <= args.warmup_steps:
-                    lr_mult = float(global_step) / float(args.warmup_steps)
-                else:
-                    lr_mult = 1.0
-                for g, base_lr_g in zip(optimizer.param_groups, base_group_lrs):
-                    g["lr"] = base_lr_g * lr_mult
-
-                if scaler.is_enabled():
-                    scaler.unscale_(optimizer)
-                grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip).item()) if args.grad_clip > 0 else 0.0
-                if scaler.is_enabled():
-                    scaler.step(optimizer)
-                    scaler.update()
-                else:
-                    optimizer.step()
-                optimizer.zero_grad(set_to_none=True)
-
-                loss_v = float(loss.item())
-                fm_v = float(fm_loss.item())
-                cls_v = float(cls_loss.item())
-                cls_cos = float(F.cosine_similarity(last_cls_pred, cls_star.float(), dim=-1).mean().item())
-                ema_loss = loss_v if ema_loss is None else 0.98 * ema_loss + 0.02 * loss_v
-                ema_fm = fm_v if ema_fm is None else 0.98 * ema_fm + 0.02 * fm_v
-                ema_cls = cls_v if ema_cls is None else 0.98 * ema_cls + 0.02 * cls_v
-
-                dt_win = max(time.time() - t_win_start, 1e-3)
-                ips = imgs_in_win / dt_win
-                pbar.set_postfix(
-                    step=global_step,
-                    fm=f"{ema_fm:.4f}",
-                    cls=f"{ema_cls:.4f}",
-                    cos=f"{cls_cos:.3f}",
-                    ips=f"{ips:.1f}",
+                loader = build_reg_dataloader(
+                    shard_paths=shard_paths,
+                    batch_size=args.batch_size,
+                    crop_size=args.crop_size,
+                    num_workers=args.num_workers,
+                    shuffle_buf=args.shuffle_buf,
+                    tag_shuffle=(not args.no_tag_shuffle),
+                    tag_dropout=args.tag_dropout,
+                    pin_memory=(device.type == "cuda"),
+                    seed=args.seed + epoch * 997,
                 )
 
-                if global_step % args.log_every == 0:
-                    if wb_run is not None:
-                        wb_run.log(
-                            {
-                                "train/loss": loss_v,
-                                "train/fm_loss": fm_v,
-                                "train/cls_mse": cls_v,
-                                "train/cls_cos_sim": cls_cos,
-                                "train/ema_loss": ema_loss,
-                                "train/ema_fm": ema_fm,
-                                "train/ema_cls": ema_cls,
-                                "train/grad_norm": grad_norm,
-                                "train/lr_mult": lr_mult,
-                                "train/img_per_sec": ips,
-                                "train/data_wait_ms": data_wait_ms,
-                                "train/epoch": epoch,
-                            },
-                            step=global_step,
-                        )
-                    t_win_start = time.time()
-                    imgs_in_win = 0
-
-                now = time.time()
-                need_val = (args.val_every > 0 and global_step % args.val_every == 0) or (
-                    args.val_every_minutes > 0 and (now - last_val_t) >= args.val_every_minutes * 60.0
-                )
-                if need_val:
-                    run_reg_validation(model, te, tokenizer, vae, val_prompts, out_dir, global_step, args, device, amp_dtype, wb_run)
-                    last_val_t = time.time()
-
-                if args.save_every_minutes > 0 and (now - last_save_t) >= args.save_every_minutes * 60.0:
-                    save_reg_checkpoint(model, out_dir, f"step_{global_step:06d}", epoch, global_step, save_dtype, args.keep_last_n)
-                    last_save_t = time.time()
-
-                if args.max_steps > 0 and global_step >= args.max_steps:
-                    break
-
+            pbar = tqdm(loader, desc=f"HDM-REG Ep {epoch}/{args.epochs}", dynamic_ncols=True)
             t_data_start = time.time()
+            t_win_start = time.time()
+            imgs_in_win = 0
 
-        pbar.close()
+            for batch in pbar:
+                data_wait_ms = (time.time() - t_data_start) * 1000.0
+                if use_streaming:
+                    u8_crop_cpu, pos_cpu, ar_cpu, u8_croco_cpu, captions = batch
+                    b = u8_crop_cpu.size(0)
+                    u8_crop_gpu = u8_crop_cpu.to(device, non_blocking=(device.type == "cuda"))
+                    u8_croco_gpu = u8_croco_cpu.to(device, non_blocking=(device.type == "cuda"))
+                    pos_gpu = pos_cpu.to(device, dtype=torch.float32, non_blocking=(device.type == "cuda"))
+                    ar_gpu = ar_cpu.to(device, dtype=torch.float32, non_blocking=(device.type == "cuda"))
+                    assert vae_mean is not None and vae_std is not None and croco is not None
+                    with torch.no_grad():
+                        latents = encode_eq_sdxl_u8(vae, u8_crop_gpu, vae_mean, vae_std, amp_dtype, sample_mode=args.vae_sample_mode)
+                        raw_cls = croco.encode_cls(u8_croco_gpu)
+                else:
+                    z_cpu, pos_cpu, ar_cpu, cls_cpu, captions = batch
+                    b = z_cpu.size(0)
+                    latents = z_cpu.to(device, dtype=torch.float32, non_blocking=(device.type == "cuda"))
+                    pos_gpu = pos_cpu.to(device, dtype=torch.float32, non_blocking=(device.type == "cuda"))
+                    ar_gpu = ar_cpu.to(device, dtype=torch.float32, non_blocking=(device.type == "cuda"))
+                    raw_cls = cls_cpu.to(device, dtype=torch.float32, non_blocking=(device.type == "cuda"))
 
-        if args.save_every > 0 and epoch % args.save_every == 0:
-            save_reg_checkpoint(model, out_dir, f"epoch_{epoch:03d}_step_{global_step:06d}", epoch, global_step, save_dtype, args.keep_last_n)
-            last_save_t = time.time()
+                # CFG caption dropout
+                if args.cond_drop_prob > 0.0:
+                    captions = ["" if random.random() < args.cond_drop_prob else c for c in captions]
 
-        if args.max_steps > 0 and global_step >= args.max_steps:
-            print(f"[train] Reached --max_steps {args.max_steps}. Stopping cleanly.", flush=True)
-            break
+                cls_star = normalize_cls_target(raw_cls, args.cls_norm, cls_mean, cls_std)
+
+                with torch.no_grad():
+                    ctx = _encode_prompts(te, tokenizer, captions, args.max_ctx_len, device, amp_dtype)
+
+                # Synchronized Logit-Normal(0, 1) linear interpolant
+                t = torch.sigmoid(torch.randn((b, 1, 1, 1), device=device, dtype=torch.float32))
+                t_1d = t.view(b, 1)
+
+                noise_z = torch.randn_like(latents)
+                noisy_z = t * noise_z + (1.0 - t) * latents
+                target_z = noise_z - latents  # image velocity objective
+
+                noise_cls = torch.randn_like(cls_star)
+                noisy_cls = t_1d * noise_cls + (1.0 - t_1d) * cls_star  # CLS x-prediction objective
+
+                if args.loop > 1 and not args.no_xsa and args.xsa_warmup_steps > 0:
+                    xsa_a = min(1.0, float(global_step) / float(args.xsa_warmup_steps))
+                    model.set_xsa_alpha(xsa_a)
+
+                with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
+                    pred_z, pred_cls = model(
+                        noisy_z,
+                        t.view(b),
+                        ctx=ctx,
+                        pos_map=pos_gpu,
+                        addon_info=ar_gpu,
+                        reg_cls=noisy_cls,
+                        return_loop_preds=use_deep_sup,
+                    )
+
+                    if use_deep_sup:
+                        n_l = len(pred_z)
+                        w_sum = float(n_l * (n_l + 1) // 2)
+                        fm_loss = sum(((r + 1) / w_sum) * F.mse_loss(pred_z[r].float(), target_z) for r in range(n_l))
+                        cls_loss = sum(((r + 1) / w_sum) * F.mse_loss(pred_cls[r].float(), cls_star) for r in range(n_l))
+                        last_cls_pred = pred_cls[-1].detach().float()
+                    else:
+                        fm_loss = F.mse_loss(pred_z.float(), target_z)
+                        cls_loss = F.mse_loss(pred_cls.float(), cls_star)
+                        last_cls_pred = pred_cls.detach().float()
+
+                    loss = fm_loss + float(args.cls_loss_weight) * cls_loss
+                    loss_scaled = loss / float(args.grad_accum)
+
+                if scaler.is_enabled():
+                    scaler.scale(loss_scaled).backward()
+                else:
+                    loss_scaled.backward()
+
+                micro_step += 1
+                imgs_in_win += b
+
+                if micro_step % args.grad_accum == 0:
+                    global_step += 1
+                    if args.warmup_steps > 0 and global_step <= args.warmup_steps:
+                        lr_mult = float(global_step) / float(args.warmup_steps)
+                    else:
+                        lr_mult = 1.0
+                    for g, base_lr_g in zip(optimizer.param_groups, base_group_lrs):
+                        g["lr"] = base_lr_g * lr_mult
+
+                    if scaler.is_enabled():
+                        scaler.unscale_(optimizer)
+                    grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip).item()) if args.grad_clip > 0 else 0.0
+                    if scaler.is_enabled():
+                        scaler.step(optimizer)
+                        scaler.update()
+                    else:
+                        optimizer.step()
+                    optimizer.zero_grad(set_to_none=True)
+
+                    loss_v = float(loss.item())
+                    fm_v = float(fm_loss.item())
+                    cls_v = float(cls_loss.item())
+                    cls_cos = float(F.cosine_similarity(last_cls_pred, cls_star.float(), dim=-1).mean().item())
+                    ema_loss = loss_v if ema_loss is None else 0.98 * ema_loss + 0.02 * loss_v
+                    ema_fm = fm_v if ema_fm is None else 0.98 * ema_fm + 0.02 * fm_v
+                    ema_cls = cls_v if ema_cls is None else 0.98 * ema_cls + 0.02 * cls_v
+
+                    dt_win = max(time.time() - t_win_start, 1e-3)
+                    ips = imgs_in_win / dt_win
+                    pbar.set_postfix(
+                        step=global_step,
+                        fm=f"{ema_fm:.4f}",
+                        cls=f"{ema_cls:.4f}",
+                        cos=f"{cls_cos:.3f}",
+                        ips=f"{ips:.1f}",
+                    )
+
+                    if global_step % args.log_every == 0:
+                        if wb_run is not None:
+                            wb_run.log(
+                                {
+                                    "train/loss": loss_v,
+                                    "train/fm_loss": fm_v,
+                                    "train/cls_mse": cls_v,
+                                    "train/cls_cos_sim": cls_cos,
+                                    "train/ema_loss": ema_loss,
+                                    "train/ema_fm": ema_fm,
+                                    "train/ema_cls": ema_cls,
+                                    "train/grad_norm": grad_norm,
+                                    "train/lr_mult": lr_mult,
+                                    "train/img_per_sec": ips,
+                                    "train/data_wait_ms": data_wait_ms,
+                                    "train/epoch": epoch,
+                                },
+                                step=global_step,
+                            )
+                        t_win_start = time.time()
+                        imgs_in_win = 0
+
+                    now = time.time()
+                    need_val = (args.val_every > 0 and global_step % args.val_every == 0) or (
+                        args.val_every_minutes > 0 and (now - last_val_t) >= args.val_every_minutes * 60.0
+                    )
+                    if need_val:
+                        run_reg_validation(
+                            model, te, tokenizer, vae, val_prompts, out_dir, global_step, args, device, amp_dtype, wb_run,
+                            offload_vae=(not use_streaming),
+                        )
+                        last_val_t = time.time()
+
+                    if args.save_every_minutes > 0 and (now - last_save_t) >= args.save_every_minutes * 60.0:
+                        save_reg_checkpoint(model, out_dir, f"step_{global_step:06d}", epoch, global_step, save_dtype, args.keep_last_n)
+                        last_save_t = time.time()
+
+                    if args.max_steps > 0 and global_step >= args.max_steps:
+                        break
+
+                t_data_start = time.time()
+
+            pbar.close()
+
+            if args.save_every > 0 and epoch % args.save_every == 0:
+                save_reg_checkpoint(model, out_dir, f"epoch_{epoch:03d}_step_{global_step:06d}", epoch, global_step, save_dtype, args.keep_last_n)
+                last_save_t = time.time()
+
+            if args.max_steps > 0 and global_step >= args.max_steps:
+                print(f"[train] Reached --max_steps {args.max_steps}. Stopping cleanly.", flush=True)
+                break
+    finally:
+        if danbooru_index is not None:
+            danbooru_index.close()
 
     if wb_run is not None:
         wb_run.finish()

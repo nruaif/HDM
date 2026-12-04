@@ -622,6 +622,57 @@ def resize_snap_short_side_pil(
     return img
 
 
+def shifted_square_crop_pil(
+    img: Image.Image,
+    crop_size: int = 512,
+    token_stride: int = 16,
+) -> tuple[torch.Tensor, torch.Tensor, float]:
+    """
+    HDM Shifted Square Crop (TechReport Sec. 3.5) on a PIL image:
+      1. Resize shortest side to `crop_size` (preserving AR).
+      2. Snap `(target_h, target_w)` to multiples of `token_stride` (`16` for EQ-SDXL p=2).
+      3. Extract a random token-aligned `crop_size x crop_size` square crop.
+      4. Return `(u8_crop [3, S, S], pos_map [(S/16)^2, 2], log_ar)`.
+    """
+    if img.mode != "RGB":
+        img = composite_rgb(img)
+    w, h = img.size
+    if min(w, h) != crop_size:
+        scale = float(crop_size) / float(min(w, h))
+        new_w = max(crop_size, int(round(w * scale)))
+        new_h = max(crop_size, int(round(h * scale)))
+        img = img.resize((new_w, new_h), Image.Resampling.BILINEAR, reducing_gap=3.0)
+        w, h = new_w, new_h
+
+    target_w = max(crop_size, (w // token_stride) * token_stride)
+    target_h = max(crop_size, (h // token_stride) * token_stride)
+    if target_w != w or target_h != h:
+        x0 = (w - target_w) // 2
+        y0 = (h - target_h) // 2
+        img = img.crop((x0, y0, x0 + target_w, y0 + target_h))
+
+    log_ar = math.log(float(target_w) / float(target_h))
+    crop_h_tok, crop_w_tok = 0, 0
+    if target_h > target_w:
+        max_steps = (target_h - target_w) // token_stride
+        crop_h_tok = random.randint(0, max_steps) if max_steps > 0 else 0
+        y0 = crop_h_tok * token_stride
+        crop = img.crop((0, y0, crop_size, y0 + crop_size))
+    elif target_w > target_h:
+        max_steps = (target_w - target_h) // token_stride
+        crop_w_tok = random.randint(0, max_steps) if max_steps > 0 else 0
+        x0 = crop_w_tok * token_stride
+        crop = img.crop((x0, 0, x0 + crop_size, crop_size))
+    else:
+        crop = img
+
+    u8_crop = torch.from_numpy(np.asarray(crop, dtype=np.uint8).transpose(2, 0, 1).copy())
+    pos_map = get_cached_cropped_pos(
+        crop_h_tok, crop_w_tok, target_h // token_stride, target_w // token_stride
+    )
+    return u8_crop, pos_map, log_ar
+
+
 def shifted_square_crop_latent(
     z: torch.Tensor,
     crop_lat_size: int = 64,
