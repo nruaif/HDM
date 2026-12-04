@@ -594,6 +594,7 @@ class XUDiT(nn.Module):
         tag_ple_config=None,
         mmdit_layers=0,
         mmdit_separate_attn=True,
+        reg_cls_dim=0,
     ):
         super().__init__()
         self.mmdit_layers = int(mmdit_layers or 0)
@@ -738,9 +739,42 @@ class XUDiT(nn.Module):
             self.tag_ple_mask = False
             self.tag_ple = None
 
+        self.reg_cls_dim = int(reg_cls_dim or 0)
+        if self.reg_cls_dim > 0:
+            # REG (arXiv:2507.01467) CLS entanglement projection + AdaLN zero-init x-prediction head
+            self.reg_cls_in = nn.Sequential(
+                nn.Linear(self.reg_cls_dim, dim, bias=True),
+                nn.LayerNorm(dim, eps=1e-6),
+            )
+            nn.init.xavier_uniform_(self.reg_cls_in[0].weight)
+            nn.init.zeros_(self.reg_cls_in[0].bias)
+            self.reg_cls_pos = nn.Parameter(torch.zeros(1, 1, dim))
+            self.reg_cls_norm = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
+            self.reg_cls_adaln = nn.Sequential(
+                nn.SiLU(),
+                nn.Linear(dim, 2 * dim, bias=True),
+            )
+            nn.init.zeros_(self.reg_cls_adaln[-1].weight)
+            nn.init.zeros_(self.reg_cls_adaln[-1].bias)
+            self.reg_cls_out = nn.Linear(dim, self.reg_cls_dim, bias=True)
+            nn.init.zeros_(self.reg_cls_out.weight)
+            nn.init.zeros_(self.reg_cls_out.bias)
+        else:
+            self.reg_cls_in = None
+            self.reg_cls_pos = None
+            self.reg_cls_norm = None
+            self.reg_cls_adaln = None
+            self.reg_cls_out = None
+
         self.init_weight()
         if self.mmdit_layers > 0:
             self.clone_mmdit_txt_from_img()
+
+    def _decode_reg_cls(self, cls_hidden: torch.Tensor, t_emb: torch.Tensor) -> torch.Tensor:
+        c_emb = t_emb[:, 0] if t_emb.ndim == 3 else t_emb
+        shift, scale = self.reg_cls_adaln(c_emb).chunk(2, dim=-1)
+        h_cls = self.reg_cls_norm(cls_hidden) * (1.0 + scale) + shift
+        return self.reg_cls_out(h_cls)
 
     def clone_mmdit_txt_from_img(self) -> int:
         """Clone image-stream weights into text-stream weights on all MMDiT blocks (0.0 Step-0 loss)."""
@@ -886,6 +920,7 @@ class XUDiT(nn.Module):
         tag_ids=None,
         num_loops=None,
         return_loop_preds=False,
+        reg_cls=None,
     ):
         n, c, h, w = x.size()
         t = t.reshape(n, -1)
@@ -930,6 +965,28 @@ class XUDiT(nn.Module):
             shared_adaln_state = None
 
         length = x.size(1)
+        has_reg_cls = reg_cls is not None
+        if has_reg_cls:
+            if self.reg_cls_dim <= 0:
+                raise ValueError("reg_cls was passed to XUDiT.forward(), but reg_cls_dim == 0.")
+            if reg_cls.ndim == 1:
+                reg_cls = reg_cls.unsqueeze(0).expand(n, -1)
+            cls_tok = self.reg_cls_in(reg_cls.to(dtype=x.dtype)).unsqueeze(1) + self.reg_cls_pos.to(
+                dtype=x.dtype
+            )
+            # Place REG CLS at index `length` (between spatial patches and text ctx) so:
+            #   1) MMDiT keeps CLS inside the image stream (`txt_len` counts only ctx + tags)
+            #   2) TREAD `keep_img/drop_img` only sample [0..length-1], so CLS is NEVER dropped
+            x = torch.cat([x, cls_tok], dim=1)
+            if pos_map is not None:
+                pos_map = torch.cat(
+                    [
+                        pos_map,
+                        torch.zeros(n, 1, pos_map.size(2), device=x.device, dtype=pos_map.dtype),
+                    ],
+                    dim=1,
+                )
+
         if self.ctx_proj is not None:
             ctx = self.ctx_proj(ctx)
             x = torch.cat([x, ctx], dim=1)
@@ -937,7 +994,7 @@ class XUDiT(nn.Module):
                 pos_map = torch.cat(
                     [
                         pos_map,
-                        torch.zeros(n, ctx.size(1), pos_map.size(2), device=x.device),
+                        torch.zeros(n, ctx.size(1), pos_map.size(2), device=x.device, dtype=pos_map.dtype),
                     ],
                     dim=1,
                 )
@@ -991,7 +1048,7 @@ class XUDiT(nn.Module):
             )
 
         full_length = x.size(1)
-        txt_len = full_length - length
+        txt_len = full_length - length - (1 if has_reg_cls else 0)
         xt_selection_length = length
         bb_x_mask = full_x_mask
         if self.use_tread:
@@ -1086,10 +1143,18 @@ class XUDiT(nn.Module):
                 )
             else:
                 out_t = bb_tensor
-            return self.out_patch(out_t[:, :length], h, w)
+            out_img = self.out_patch(out_t[:, :length], h, w)
+            if has_reg_cls:
+                out_cls = self._decode_reg_cls(out_t[:, length], t_emb)
+                return out_img, out_cls
+            return out_img
 
         if want_loop_preds:
-            out = [_decode_post(bo) for bo in backbone_out]
+            decoded = [_decode_post(bo) for bo in backbone_out]
+            if has_reg_cls:
+                out = ([d[0] for d in decoded], [d[1] for d in decoded])
+            else:
+                out = decoded
         else:
             out = _decode_post(backbone_out)
 
