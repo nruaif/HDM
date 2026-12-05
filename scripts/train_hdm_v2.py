@@ -1361,11 +1361,12 @@ class PreEncodedLatentShiftedCropStore:
 def clean_state_dict(sd: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     out: dict[str, torch.Tensor] = {}
     for k, v in sd.items():
-        if k.startswith("model."):
-            k = k[len("model."):]
-        if k.startswith("xudit."):
-            k = k[len("xudit."):]
+        if k.startswith(("vae.", "vae_mean", "vae_std", "te.")):
+            continue
         k = k.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
+        for pfx in ("unet.model.", "unet.", "model.", "xudit."):
+            if k.startswith(pfx):
+                k = k[len(pfx):]
         out[k] = v
     return out
 
@@ -1508,20 +1509,30 @@ def load_hdm_eqsdxl_v2(
         if not k.startswith(("tag_ple.", "d_emb.", "w_emb."))
     }
     has_mmdit_in_ckpt = any(_is_mmdit_txt_key(k) for k in state_dict)
+    has_addon_in_ckpt = any(k.startswith("addon_info_embs_proj.") for k in state_dict)
     if mmdit_layers == 0 and has_mmdit_in_ckpt:
         state_dict = {k: v for k, v in state_dict.items() if not _is_mmdit_txt_key(k)}
 
-    if mmdit_layers > 0 and not has_mmdit_in_ckpt:
+    need_clone_mmdit = mmdit_layers > 0 and not has_mmdit_in_ckpt
+    need_init_addon = (model.addon_info_embs_proj is not None if hasattr(model, "addon_info_embs_proj") else False) and not has_addon_in_ckpt
+    if need_clone_mmdit or need_init_addon:
         missing, unexpected = model.load_state_dict(state_dict, strict=False)
-        bad_missing = [k for k in missing if not _is_mmdit_txt_key(k)]
+        bad_missing = [
+            k for k in missing
+            if not (need_clone_mmdit and _is_mmdit_txt_key(k))
+            and not (need_init_addon and k.startswith("addon_info_embs_proj."))
+        ]
         assert not bad_missing and not unexpected, (
             f"Checkpoint mismatch loading {src_label}: missing={bad_missing}, unexpected={unexpected}"
         )
-        n_cloned = model.clone_mmdit_txt_from_img()
         print(f"Loaded EQ-SDXL HDM-340M from {src_label} (all patch & backbone weights preserved!).", flush=True)
         if ctx_msg:
             print(f"  Multi-layer TE: {ctx_msg}", flush=True)
-        print(f"  Initialized {n_cloned} MMDiT block(s) (cloned 1:1 from img stream).", flush=True)
+        if need_init_addon:
+            print("  Initialized zero-output `addon_info_embs_proj` (not present in 512px stage checkpoint).", flush=True)
+        if need_clone_mmdit:
+            n_cloned = model.clone_mmdit_txt_from_img()
+            print(f"  Initialized {n_cloned} MMDiT block(s) (cloned 1:1 from img stream).", flush=True)
     else:
         model.load_state_dict(state_dict, strict=True)
         print(f"Loaded EQ-SDXL HDM-340M from {src_label} (strict=True, exact 1:1 match!).", flush=True)

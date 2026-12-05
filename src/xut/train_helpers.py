@@ -1006,8 +1006,10 @@ class MultiLayerTextEncoder(nn.Module):
 def clean_state_dict(sd: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     out = {}
     for k, v in sd.items():
-        nk = k.replace("._orig_mod.", ".")
-        for pfx in ("model.", "xudit."):
+        if k.startswith(("vae.", "vae_mean", "vae_std", "te.")):
+            continue
+        nk = k.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
+        for pfx in ("unet.model.", "unet.", "model.", "xudit."):
             if nk.startswith(pfx):
                 nk = nk[len(pfx) :]
         out[nk] = v
@@ -1107,6 +1109,7 @@ def load_hdm_eqsdxl(
 
     has_mmdit = any(_is_mmdit_txt_key(k) for k in state_dict)
     has_reg = any(k.startswith("reg_cls_") for k in state_dict)
+    has_addon = any(k.startswith("addon_info_embs_proj.") for k in state_dict)
     if mmdit_layers == 0 and has_mmdit:
         state_dict = {k: v for k, v in state_dict.items() if not _is_mmdit_txt_key(k)}
     if reg_cls_dim == 0 and has_reg:
@@ -1114,14 +1117,18 @@ def load_hdm_eqsdxl(
 
     need_clone_mmdit = mmdit_layers > 0 and not has_mmdit
     need_init_reg = reg_cls_dim > 0 and not has_reg
-    if need_clone_mmdit or need_init_reg:
+    need_init_addon = hasattr(model, "addon_info_embs_proj") and not has_addon
+    if need_clone_mmdit or need_init_reg or need_init_addon:
         missing, unexpected = model.load_state_dict(state_dict, strict=False)
         bad_missing = [
             k for k in missing
             if not (need_clone_mmdit and _is_mmdit_txt_key(k))
             and not (need_init_reg and k.startswith("reg_cls_"))
+            and not (need_init_addon and k.startswith("addon_info_embs_proj."))
         ]
         assert not bad_missing and not unexpected, f"Checkpoint mismatch loading {src_label}: missing={bad_missing}, unexpected={unexpected}"
+        if need_init_addon:
+            print("  [arch] Initialized zero-output `addon_info_embs_proj` (not in 512px stage ckpt).", flush=True)
         if need_clone_mmdit:
             n_cloned = model.clone_mmdit_txt_from_img()
             print(f"  [arch] Cloned {n_cloned} MMDiT block(s) 1:1 from img stream.", flush=True)
