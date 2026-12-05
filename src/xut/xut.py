@@ -5,7 +5,7 @@ from torch.utils.checkpoint import checkpoint
 
 from .modules.norm import RMSNorm
 from .modules.transformer import TransformerBlock, MMDiTBlock
-from .modules.patch import PatchEmbed, UnPatch
+from .modules.patch import PatchEmbed, UnPatch, Conv3x3PatchEmbed, Conv3x3PixelShuffleUnPatch
 from .modules.axial_rope import make_axial_pos
 from .modules.time_emb import TimestepEmbedding
 from .modules.norm import RMSNorm, DyT
@@ -595,6 +595,7 @@ class XUDiT(nn.Module):
         mmdit_layers=0,
         mmdit_separate_attn=True,
         reg_cls_dim=0,
+        conv3x3_patch=False,
     ):
         super().__init__()
         self.mmdit_layers = int(mmdit_layers or 0)
@@ -664,8 +665,13 @@ class XUDiT(nn.Module):
             )
 
         self.patch_size = patch_size
-        self.in_patch = PatchEmbed(patch_size, input_dim, dim)
-        self.out_patch = UnPatch(patch_size, dim, input_dim)
+        self.conv3x3_patch = bool(conv3x3_patch)
+        if self.conv3x3_patch:
+            self.in_patch = Conv3x3PatchEmbed(patch_size, input_dim, dim)
+            self.out_patch = Conv3x3PixelShuffleUnPatch(patch_size, dim, input_dim)
+        else:
+            self.in_patch = PatchEmbed(patch_size, input_dim, dim)
+            self.out_patch = UnPatch(patch_size, dim, input_dim)
         self.time_emb = TimestepEmbedding(dim)
         if double_t:
             self.r_emb = TimestepEmbedding(dim)
