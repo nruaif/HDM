@@ -668,6 +668,9 @@ def encode_hdm_text(
     )
     input_ids = tok.input_ids.to(device, non_blocking=True)
     attn_mask = tok.attention_mask.to(device, non_blocking=True)
+    if input_ids.shape[1] == 0:
+        out_dim = int(text_encoder.qwen.config.hidden_size) * len(text_encoder.layers)
+        return torch.zeros((len(texts), 8, out_dim), device=device, dtype=amp_dtype)
     is_empty = torch.tensor([not t.strip() for t in texts], device=device, dtype=torch.bool)
     qwen_mask = attn_mask.clone()
     if is_empty.any():
