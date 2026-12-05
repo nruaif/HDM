@@ -50,7 +50,12 @@ fi
     HF_XET_HIGH_PERFORMANCE=1 \
     HF_HOME=/data/hf_cache \
     exec python3 -u /data/HDM/scripts/train_hdm_reg.py \
+        --hf_repo Shio-Koube/Anima-gen \
+        --start_shard 120 \
+        --num_shards 80 \
+        --anima_tag anima_generated \
         --danbooru_repo nyanko-devs/danbooru2026 \
+        --danbooru_ratio 0.9 \
         --danbooru_min_score 0 \
         --danbooru_index_dir /tmp/danbooru2026_anima_index \
         --croco_cache_dir /data/hf_cache/croco \

@@ -89,6 +89,7 @@ from xut.train_helpers import (
     download_tar_xet,
     encode_eq_sdxl_u8,
     get_eq_sdxl_stats,
+    list_anima_shards,
     list_danbooru_shards,
     list_local_tar_shards,
     load_hdm_eqsdxl,
@@ -114,7 +115,7 @@ except ImportError:
 
 
 # ---------------------------------------------------------------------------
-# 1A. Zero-Disk Streaming Danbooru2026 Loader (Async Xet Prefetch + Parallel Decode)
+# 1A. Zero-Disk Streaming Loaders (Danbooru2026 + Anima-gen + Dual-Stream Mixer)
 # ---------------------------------------------------------------------------
 def _decode_stream_sample(
     raw_bytes: bytes,
@@ -123,6 +124,7 @@ def _decode_stream_sample(
     min_side: int,
     tag_shuffle: bool,
     tag_dropout: float,
+    required_tag: str | None = None,
 ):
     try:
         with Image.open(io.BytesIO(raw_bytes)) as im:
@@ -130,7 +132,12 @@ def _decode_stream_sample(
                 return None
             rgb = composite_rgb(im)
         u8_crop, pos_map, log_ar = shifted_square_crop_pil(rgb, crop_size=crop_size, token_stride=16)
-        cap = normalize_anima_caption(caption, tag_shuffle=tag_shuffle, tag_dropout=tag_dropout)
+        cap = normalize_anima_caption(
+            caption,
+            tag_shuffle=tag_shuffle,
+            tag_dropout=tag_dropout,
+            required_tag=required_tag,
+        )
         return u8_crop, pos_map, float(log_ar), cap
     except Exception:
         return None
@@ -148,12 +155,108 @@ def _collate_stream_batch(items: list, pin_memory: bool = False):
     return u8_crop, pos, ar, list(caps)
 
 
+def _put_safe(q: queue.Queue, item, stop_evt: threading.Event) -> bool:
+    while not stop_evt.is_set():
+        try:
+            q.put(item, timeout=0.25)
+            return True
+        except queue.Full:
+            continue
+    return False
+
+
+def _put_sentinel(q: queue.Queue, sentinel, stop_evt: threading.Event):
+    while True:
+        try:
+            q.put(sentinel, timeout=0.25)
+            return
+        except queue.Full:
+            if stop_evt.is_set():
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+
+
+def _drain_queue(q: queue.Queue):
+    try:
+        while True:
+            q.get_nowait()
+    except queue.Empty:
+        pass
+
+
+def _iter_reservoir_batches(
+    sample_iter_fn,
+    batch_size: int,
+    shuffle_buf: int,
+    pin_memory: bool,
+    seed: int,
+):
+    """Wrap a `stream_samples(seed, stop_evt, infinite=False)` generator in a threaded reservoir batcher."""
+    stop_evt = threading.Event()
+    batch_q: queue.Queue = queue.Queue(maxsize=4)
+    sentinel = object()
+    eff_buf = max(batch_size * 2, int(shuffle_buf))
+
+    def _producer():
+        rng = random.Random(seed + 1337)
+        reservoir: list = []
+        cur_batch: list = []
+        try:
+            for sample in sample_iter_fn(seed, stop_evt, False):
+                if stop_evt.is_set():
+                    break
+                if len(reservoir) < eff_buf:
+                    reservoir.append(sample)
+                    continue
+                idx_r = rng.randrange(len(reservoir))
+                out_sample = reservoir[idx_r]
+                reservoir[idx_r] = sample
+                cur_batch.append(out_sample)
+                if len(cur_batch) >= batch_size:
+                    coll = _collate_stream_batch(cur_batch, pin_memory=pin_memory)
+                    cur_batch = []
+                    if not _put_safe(batch_q, coll, stop_evt):
+                        break
+            if not stop_evt.is_set():
+                rng.shuffle(reservoir)
+                for s_rem in reservoir:
+                    if stop_evt.is_set():
+                        break
+                    cur_batch.append(s_rem)
+                    if len(cur_batch) >= batch_size:
+                        coll = _collate_stream_batch(cur_batch, pin_memory=pin_memory)
+                        cur_batch = []
+                        if not _put_safe(batch_q, coll, stop_evt):
+                            break
+        except BaseException as exc:
+            _put_safe(batch_q, exc, stop_evt)
+        finally:
+            _put_sentinel(batch_q, sentinel, stop_evt)
+
+    th = threading.Thread(target=_producer, daemon=True)
+    th.start()
+    try:
+        while True:
+            batch = batch_q.get()
+            if batch is sentinel:
+                break
+            if isinstance(batch, BaseException):
+                raise batch
+            yield batch
+    finally:
+        stop_evt.set()
+        _drain_queue(batch_q)
+        th.join(timeout=5.0)
+
+
 class DanbooruRegStreamLoader:
     """
     Zero-disk sequential tar streaming loader for `nyanko-devs/danbooru2026` (or local tars):
       - Async background shard pre-download (`queue(1)`) + immediate cleanup after consumption.
       - Sequential `tarfile.open(..., "r|", bufsize=1MB)` + `ThreadPoolExecutor` PIL decode/crop.
-      - Bounded reservoir shuffle buffer + pre-collated pinned CPU batches ready for GPU VAE + CroCo.
+      - Joins image post IDs with `CompactDanbooruIndex` (no `anima_generated` tag).
     """
 
     def __init__(
@@ -165,7 +268,6 @@ class DanbooruRegStreamLoader:
         index: CompactDanbooruIndex,
         batch_size: int = 16,
         crop_size: int = 512,
-        croco_size: int = 224,
         min_side: int = 256,
         decode_workers: int = 8,
         shuffle_buf: int = 256,
@@ -176,14 +278,12 @@ class DanbooruRegStreamLoader:
         seed: int = 42,
     ):
         self.shards = list(source_shards)
-        random.Random(seed).shuffle(self.shards)
         self.use_local = bool(use_local)
         self.danbooru_repo = danbooru_repo
         self.hf_token = hf_token
         self.index = index
         self.batch_size = int(batch_size)
         self.crop_size = int(crop_size)
-        self.croco_size = int(croco_size)
         self.min_side = int(min_side)
         self.decode_workers = max(1, int(decode_workers))
         self.shuffle_buf = max(self.batch_size * 2, int(shuffle_buf))
@@ -193,181 +293,418 @@ class DanbooruRegStreamLoader:
         self.keep_source_cache = bool(keep_source_cache)
         self.seed = int(seed)
 
-    def __iter__(self):
-        stop_evt = threading.Event()
+    def stream_samples(self, seed: int, stop_evt: threading.Event, infinite: bool = False):
+        dl_stop = threading.Event()
         dl_q: queue.Queue = queue.Queue(maxsize=1)
-        batch_q: queue.Queue = queue.Queue(maxsize=4)
+        sentinel = object()
 
-        def _put_safe(q: queue.Queue, item):
-            while not stop_evt.is_set():
+        def _is_stopped() -> bool:
+            return stop_evt.is_set() or dl_stop.is_set()
+
+        def _put_dl(item) -> bool:
+            while not _is_stopped():
                 try:
-                    q.put(item, timeout=0.25)
+                    dl_q.put(item, timeout=0.25)
                     return True
                 except queue.Full:
                     continue
             return False
 
         def _downloader():
+            cycle = 0
             try:
-                for shard_ref in self.shards:
-                    if stop_evt.is_set():
+                while not _is_stopped():
+                    order = list(self.shards)
+                    random.Random(seed + cycle * 104729).shuffle(order)
+                    for shard_ref in order:
+                        if _is_stopped():
+                            break
+                        if self.use_local:
+                            if not _put_dl((shard_ref, False)):
+                                break
+                        else:
+                            try:
+                                local_p = download_tar_xet(self.danbooru_repo, shard_ref, self.hf_token)
+                            except Exception as e:
+                                print(f"[danbooru warn] Failed downloading {shard_ref}: {e}", flush=True)
+                                continue
+                            if not _put_dl((local_p, not self.keep_source_cache)):
+                                if not self.keep_source_cache:
+                                    cleanup_cached_tar(local_p)
+                                break
+                    cycle += 1
+                    if not infinite:
                         break
-                    if self.use_local:
-                        if not _put_safe(dl_q, (shard_ref, False)):
-                            break
-                    else:
-                        local_p = download_tar_xet(self.danbooru_repo, shard_ref, self.hf_token)
-                        if not _put_safe(dl_q, (local_p, not self.keep_source_cache)):
-                            if not self.keep_source_cache:
-                                cleanup_cached_tar(local_p)
-                            break
             except BaseException as exc:
-                _put_safe(dl_q, exc)
+                _put_dl(exc)
             finally:
                 while True:
                     try:
-                        dl_q.put(None, timeout=0.25)
+                        dl_q.put(sentinel, timeout=0.25)
                         break
                     except queue.Full:
-                        if stop_evt.is_set():
-                            try:
-                                dl_q.get_nowait()
-                            except queue.Empty:
-                                pass
+                        if _is_stopped():
+                            _drain_queue(dl_q)
 
-        def _producer():
-            rng = random.Random(self.seed + 1337)
-            reservoir: list = []
-            cur_batch: list = []
+        t_dl = threading.Thread(target=_downloader, daemon=True)
+        t_dl.start()
+        try:
+            with ThreadPoolExecutor(max_workers=self.decode_workers) as pool:
+                max_in_flight = max(self.batch_size * 4, self.decode_workers * 8)
+                while not _is_stopped():
+                    try:
+                        item = dl_q.get(timeout=0.25)
+                    except queue.Empty:
+                        continue
+                    if item is sentinel:
+                        break
+                    if isinstance(item, BaseException):
+                        raise item
+                    local_tar, should_cleanup = item
+                    in_flight = []
+                    try:
+                        with tarfile.open(local_tar, "r|", bufsize=1024 * 1024) as tf:
+                            for m in tf:
+                                if _is_stopped():
+                                    break
+                                if not m.isfile():
+                                    continue
+                                if not m.name.lower().endswith((".webp", ".jpg", ".jpeg", ".png")):
+                                    continue
+                                pm = POST_ID_RE.search(Path(m.name).stem)
+                                if not pm:
+                                    continue
+                                cap = self.index.get(int(pm.group(1)))
+                                if not cap:
+                                    continue
+                                fobj = tf.extractfile(m)
+                                if fobj is None:
+                                    continue
+                                raw = fobj.read()
+                                in_flight.append(
+                                    pool.submit(
+                                        _decode_stream_sample,
+                                        raw,
+                                        cap,
+                                        self.crop_size,
+                                        self.min_side,
+                                        self.tag_shuffle,
+                                        self.tag_dropout,
+                                        None,
+                                    )
+                                )
+                                if len(in_flight) >= max_in_flight:
+                                    for fut in in_flight:
+                                        if _is_stopped():
+                                            break
+                                        res = fut.result()
+                                        if res is not None:
+                                            yield res
+                                    in_flight.clear()
+                        for fut in in_flight:
+                            if _is_stopped():
+                                break
+                            res = fut.result()
+                            if res is not None:
+                                yield res
+                        in_flight.clear()
+                    except Exception as e:
+                        print(f"[danbooru warn] Error streaming shard {local_tar}: {e}", flush=True)
+                    finally:
+                        if should_cleanup:
+                            cleanup_cached_tar(local_tar)
+        finally:
+            dl_stop.set()
+            _drain_queue(dl_q)
+            t_dl.join(timeout=5.0)
 
-            def _push_decoded(sample):
-                nonlocal cur_batch
-                if sample is None:
+    def __iter__(self):
+        return _iter_reservoir_batches(
+            self.stream_samples,
+            batch_size=self.batch_size,
+            shuffle_buf=self.shuffle_buf,
+            pin_memory=self.pin_memory,
+            seed=self.seed,
+        )
+
+
+class AnimaRegStreamLoader:
+    """
+    Zero-disk sequential tar streaming loader for paired img+txt shards (e.g. `Shio-Koube/Anima-gen`),
+    injecting `required_tag` (default `anima_generated`) into every caption.
+    """
+
+    def __init__(
+        self,
+        source_shards: list[str],
+        use_local: bool,
+        hf_repo: str,
+        hf_token: str | None,
+        batch_size: int = 16,
+        crop_size: int = 512,
+        min_side: int = 256,
+        decode_workers: int = 4,
+        shuffle_buf: int = 256,
+        tag_shuffle: bool = True,
+        tag_dropout: float = 0.1,
+        required_tag: str | None = "anima_generated",
+        pin_memory: bool = True,
+        keep_source_cache: bool = False,
+        seed: int = 42,
+    ):
+        self.shards = list(source_shards)
+        self.use_local = bool(use_local)
+        self.hf_repo = hf_repo
+        self.hf_token = hf_token
+        self.batch_size = int(batch_size)
+        self.crop_size = int(crop_size)
+        self.min_side = int(min_side)
+        self.decode_workers = max(1, int(decode_workers))
+        self.shuffle_buf = max(self.batch_size * 2, int(shuffle_buf))
+        self.tag_shuffle = bool(tag_shuffle)
+        self.tag_dropout = float(tag_dropout)
+        self.required_tag = required_tag.strip() if required_tag else None
+        self.pin_memory = bool(pin_memory)
+        self.keep_source_cache = bool(keep_source_cache)
+        self.seed = int(seed)
+
+    def stream_samples(self, seed: int, stop_evt: threading.Event, infinite: bool = False):
+        dl_stop = threading.Event()
+        dl_q: queue.Queue = queue.Queue(maxsize=1)
+        sentinel = object()
+
+        def _is_stopped() -> bool:
+            return stop_evt.is_set() or dl_stop.is_set()
+
+        def _put_dl(item) -> bool:
+            while not _is_stopped():
+                try:
+                    dl_q.put(item, timeout=0.25)
                     return True
-                if len(reservoir) < self.shuffle_buf:
-                    reservoir.append(sample)
-                    return True
-                idx_r = rng.randrange(len(reservoir))
-                out_sample = reservoir[idx_r]
-                reservoir[idx_r] = sample
-                cur_batch.append(out_sample)
-                if len(cur_batch) >= self.batch_size:
-                    coll = _collate_stream_batch(cur_batch, pin_memory=self.pin_memory)
-                    cur_batch = []
-                    return _put_safe(batch_q, coll)
-                return True
+                except queue.Full:
+                    continue
+            return False
 
+        def _downloader():
+            cycle = 0
             try:
-                with ThreadPoolExecutor(max_workers=self.decode_workers) as pool:
-                    max_in_flight = max(self.batch_size * 4, self.decode_workers * 8)
-                    while not stop_evt.is_set():
-                        item = dl_q.get()
-                        if item is None:
+                while not _is_stopped():
+                    order = list(self.shards)
+                    random.Random(seed + cycle * 7919).shuffle(order)
+                    for shard_ref in order:
+                        if _is_stopped():
                             break
-                        if isinstance(item, BaseException):
-                            _put_safe(batch_q, item)
-                            return
-                        local_tar, should_cleanup = item
-                        in_flight = []
-                        try:
-                            with tarfile.open(local_tar, "r|", bufsize=1024 * 1024) as tf:
-                                for m in tf:
-                                    if stop_evt.is_set():
-                                        break
-                                    if not m.isfile():
-                                        continue
-                                    low = m.name.lower()
-                                    if not low.endswith((".webp", ".jpg", ".jpeg", ".png")):
-                                        continue
-                                    pm = POST_ID_RE.search(Path(m.name).stem)
-                                    if not pm:
-                                        continue
-                                    cap = self.index.get(int(pm.group(1)))
-                                    if not cap:
-                                        continue
-                                    fobj = tf.extractfile(m)
-                                    if fobj is None:
-                                        continue
-                                    raw = fobj.read()
+                        if self.use_local:
+                            if not _put_dl((shard_ref, False)):
+                                break
+                        else:
+                            try:
+                                local_p = download_tar_xet(self.hf_repo, shard_ref, self.hf_token)
+                            except Exception as e:
+                                print(f"[anima warn] Failed downloading {shard_ref}: {e}", flush=True)
+                                continue
+                            if not _put_dl((local_p, not self.keep_source_cache)):
+                                if not self.keep_source_cache:
+                                    cleanup_cached_tar(local_p)
+                                break
+                    cycle += 1
+                    if not infinite:
+                        break
+            except BaseException as exc:
+                _put_dl(exc)
+            finally:
+                while True:
+                    try:
+                        dl_q.put(sentinel, timeout=0.25)
+                        break
+                    except queue.Full:
+                        if _is_stopped():
+                            _drain_queue(dl_q)
+
+        t_dl = threading.Thread(target=_downloader, daemon=True)
+        t_dl.start()
+        try:
+            with ThreadPoolExecutor(max_workers=self.decode_workers) as pool:
+                max_in_flight = max(self.batch_size * 4, self.decode_workers * 8)
+                while not _is_stopped():
+                    try:
+                        item = dl_q.get(timeout=0.25)
+                    except queue.Empty:
+                        continue
+                    if item is sentinel:
+                        break
+                    if isinstance(item, BaseException):
+                        raise item
+                    local_tar, should_cleanup = item
+                    pending: dict[str, dict[str, bytes]] = {}
+                    in_flight = []
+                    try:
+                        with tarfile.open(local_tar, "r|", bufsize=1024 * 1024) as tf:
+                            for m in tf:
+                                if _is_stopped():
+                                    break
+                                if not m.isfile():
+                                    continue
+                                name = m.name.rsplit("/", 1)[-1]
+                                if "." not in name:
+                                    continue
+                                key, ext = name.rsplit(".", 1)
+                                ext_l = ext.lower()
+                                if ext_l not in ("webp", "png", "jpg", "jpeg", "txt"):
+                                    continue
+                                fobj = tf.extractfile(m)
+                                if fobj is None:
+                                    continue
+                                entry = pending.setdefault(key, {})
+                                entry[ext_l] = fobj.read()
+                                img_ext = next((e for e in ("webp", "png", "jpg", "jpeg") if e in entry), None)
+                                if img_ext and "txt" in entry:
+                                    raw_img = entry[img_ext]
+                                    raw_cap = entry["txt"].decode("utf-8", errors="replace").strip()
+                                    pending.pop(key, None)
                                     in_flight.append(
                                         pool.submit(
                                             _decode_stream_sample,
-                                            raw,
-                                            cap,
+                                            raw_img,
+                                            raw_cap,
                                             self.crop_size,
                                             self.min_side,
                                             self.tag_shuffle,
                                             self.tag_dropout,
+                                            self.required_tag,
                                         )
                                     )
                                     if len(in_flight) >= max_in_flight:
                                         for fut in in_flight:
-                                            if not _push_decoded(fut.result()):
+                                            if _is_stopped():
                                                 break
+                                            res = fut.result()
+                                            if res is not None:
+                                                yield res
                                         in_flight.clear()
-                                        if stop_evt.is_set():
-                                            break
+                        for fut in in_flight:
+                            if _is_stopped():
+                                break
+                            res = fut.result()
+                            if res is not None:
+                                yield res
+                        in_flight.clear()
+                    except Exception as e:
+                        print(f"[anima warn] Error streaming shard {local_tar}: {e}", flush=True)
+                    finally:
+                        if should_cleanup:
+                            cleanup_cached_tar(local_tar)
+        finally:
+            dl_stop.set()
+            _drain_queue(dl_q)
+            t_dl.join(timeout=5.0)
 
-                            for fut in in_flight:
-                                if stop_evt.is_set():
-                                    break
-                                if not _push_decoded(fut.result()):
-                                    break
-                            in_flight.clear()
-                        except Exception as e:
-                            print(f"[warn] Error streaming shard {local_tar}: {e}", flush=True)
-                        finally:
-                            if should_cleanup:
-                                cleanup_cached_tar(local_tar)
+    def __iter__(self):
+        return _iter_reservoir_batches(
+            self.stream_samples,
+            batch_size=self.batch_size,
+            shuffle_buf=self.shuffle_buf,
+            pin_memory=self.pin_memory,
+            seed=self.seed,
+        )
 
-                # Drain remaining reservoir into full batches
-                rng.shuffle(reservoir)
-                for s_rem in reservoir:
-                    if stop_evt.is_set():
+
+class DualRegStreamLoader:
+    """
+    Concurrent dual-stream mixer combining `AnimaRegStreamLoader` (`+anima_generated`) and
+    `DanbooruRegStreamLoader` (real Danbooru2026) per-sample inside every batch at `danbooru_ratio`.
+    """
+
+    def __init__(
+        self,
+        anima_loader: AnimaRegStreamLoader,
+        danbooru_loader: DanbooruRegStreamLoader,
+        danbooru_ratio: float = 0.9,
+        batch_size: int = 16,
+        pin_memory: bool = True,
+        seed: int = 42,
+    ):
+        self.anima_loader = anima_loader
+        self.danbooru_loader = danbooru_loader
+        self.danbooru_ratio = max(0.0, min(1.0, float(danbooru_ratio)))
+        self.batch_size = int(batch_size)
+        self.pin_memory = bool(pin_memory)
+        self.seed = int(seed)
+
+    def __iter__(self):
+        stop_evt = threading.Event()
+        anima_q: queue.Queue = queue.Queue(maxsize=max(64, self.batch_size * 4))
+        dan_q: queue.Queue = queue.Queue(maxsize=max(64, self.batch_size * 4))
+        out_q: queue.Queue = queue.Queue(maxsize=4)
+        sentinel = object()
+
+        def _run_src(loader, q_dst: queue.Queue, seed: int, infinite: bool):
+            try:
+                for sample in loader.stream_samples(seed, stop_evt, infinite=infinite):
+                    if not _put_safe(q_dst, sample, stop_evt):
                         break
-                    cur_batch.append(s_rem)
+            except BaseException as exc:
+                _put_safe(q_dst, exc, stop_evt)
+            finally:
+                _put_sentinel(q_dst, sentinel, stop_evt)
+
+        def _get_safe(q: queue.Queue):
+            while not stop_evt.is_set():
+                try:
+                    return q.get(timeout=0.25)
+                except queue.Empty:
+                    continue
+            return sentinel
+
+        def _mixer():
+            rng = random.Random(self.seed + 31337)
+            cur_batch: list = []
+            try:
+                while not stop_evt.is_set():
+                    pick_dan = rng.random() < self.danbooru_ratio
+                    src_q = dan_q if pick_dan else anima_q
+                    item = _get_safe(src_q)
+                    if item is sentinel:
+                        if not pick_dan or stop_evt.is_set():
+                            break
+                        item = _get_safe(anima_q)
+                        if item is sentinel:
+                            break
+                    if isinstance(item, BaseException):
+                        raise item
+                    cur_batch.append(item)
                     if len(cur_batch) >= self.batch_size:
                         coll = _collate_stream_batch(cur_batch, pin_memory=self.pin_memory)
                         cur_batch = []
-                        if not _put_safe(batch_q, coll):
+                        if not _put_safe(out_q, coll, stop_evt):
                             break
             except BaseException as exc:
-                _put_safe(batch_q, exc)
+                _put_safe(out_q, exc, stop_evt)
             finally:
-                while True:
-                    try:
-                        batch_q.put(None, timeout=0.25)
-                        break
-                    except queue.Full:
-                        if stop_evt.is_set():
-                            try:
-                                batch_q.get_nowait()
-                            except queue.Empty:
-                                pass
+                stop_evt.set()
+                _put_sentinel(out_q, sentinel, stop_evt)
 
-        t_dl = threading.Thread(target=_downloader, daemon=True)
-        t_prod = threading.Thread(target=_producer, daemon=True)
-        t_dl.start()
-        t_prod.start()
+        t_a = threading.Thread(target=_run_src, args=(self.anima_loader, anima_q, self.seed, False), daemon=True)
+        t_d = threading.Thread(target=_run_src, args=(self.danbooru_loader, dan_q, self.seed + 997, True), daemon=True)
+        t_m = threading.Thread(target=_mixer, daemon=True)
+        t_a.start()
+        t_d.start()
+        t_m.start()
         try:
             while True:
-                batch = batch_q.get()
-                if batch is None:
+                batch = out_q.get()
+                if batch is sentinel:
                     break
                 if isinstance(batch, BaseException):
                     raise batch
                 yield batch
         finally:
             stop_evt.set()
-            # Drain queues briefly so worker threads exit promptly
-            for q_drain in (batch_q, dl_q):
-                try:
-                    while True:
-                        q_drain.get_nowait()
-                except queue.Empty:
-                    pass
-            t_prod.join(timeout=5.0)
-            t_dl.join(timeout=5.0)
+            for q_d in (out_q, anima_q, dan_q):
+                _drain_queue(q_d)
+            t_m.join(timeout=5.0)
+            t_a.join(timeout=5.0)
+            t_d.join(timeout=5.0)
 
 
 # ---------------------------------------------------------------------------
@@ -574,7 +911,7 @@ def load_cls_stats(
 
 @torch.no_grad()
 def calibrate_stream_cls_stats(
-    stream_loader: DanbooruRegStreamLoader,
+    stream_loader,
     croco: CroCoV2Encoder,
     target_samples: int,
     save_path: Path,
@@ -926,11 +1263,20 @@ def save_reg_checkpoint(
 def parse_args():
     p = argparse.ArgumentParser(description="HDM-REG Trainer (Base HDM + MMDiT4 + 3-layer Qwen3 + CroCo v2 CLS x-prediction)")
 
-    # Dataset mode: omit --wds_dir for zero-disk Danbooru2026 streaming (default), OR pass --wds_dir for pre-cached shards
-    p.add_argument("--wds_dir", type=str, default="", help="Optional pre-cached WDS shard dir (empty = zero-disk Danbooru2026 streaming)")
+    # Dataset mode: omit --wds_dir for zero-disk dual-stream (Anima-gen + Danbooru2026), OR pass --wds_dir for pre-cached shards
+    p.add_argument("--wds_dir", type=str, default="", help="Optional pre-cached WDS shard dir (empty = zero-disk streaming)")
     p.add_argument("--stats_json", type=str, default="", help="Optional CLS stats JSON (default: <wds_dir>/dataset_stats.json or <out_dir>/cls_stats.json)")
+    p.add_argument("--hf_repo", type=str, default="Shio-Koube/Anima-gen", help="Anima-gen paired img+txt HF dataset repo (set '' for 100%% Danbooru)")
+    p.add_argument("--anima_local_dir", type=str, default="", help="Optional local dir of Anima-gen .tar shards")
+    p.add_argument("--start_shard", type=int, default=120, help="Start shard ID for Anima-gen (or WDS shards when --wds_dir is set)")
+    p.add_argument("--num_shards", type=int, default=80, help="Number of Anima-gen shards (0 = all)")
+    p.add_argument("--anima_tag", type=str, default="anima_generated", help="Tag injected on Anima-gen samples (empty = disable)")
+
     p.add_argument("--danbooru_repo", type=str, default="nyanko-devs/danbooru2026")
     p.add_argument("--danbooru_local_dir", type=str, default="", help="Optional local dir of raw Danbooru .tar shards (streaming mode)")
+    p.add_argument("--danbooru_start_shard", type=int, default=0)
+    p.add_argument("--danbooru_num_shards", type=int, default=0, help="Number of Danbooru shards (0 = all 1000 shards)")
+    p.add_argument("--danbooru_ratio", type=float, default=0.9, help="Fraction of real Danbooru2026 samples per batch (1.0=Danbooru only, 0.0=Anima only, 0.9=90%% Danbooru + 10%% Anima)")
     p.add_argument("--danbooru_meta_parquet", type=str, default="")
     p.add_argument("--danbooru_index_dir", type=str, default="/tmp/danbooru2026_anima_index")
     p.add_argument("--danbooru_rating", type=str, default="")
@@ -939,8 +1285,6 @@ def parse_args():
     p.add_argument("--min_side", type=int, default=256)
     p.add_argument("--keep_source_cache", action="store_true")
 
-    p.add_argument("--start_shard", type=int, default=0)
-    p.add_argument("--num_shards", type=int, default=0, help="0 = use all shards")
     p.add_argument("--num_workers", type=int, default=4, help="DataLoader workers (WDS mode)")
     p.add_argument("--decode_workers", type=int, default=8, help="Parallel PIL decode/crop threads (streaming mode)")
     p.add_argument("--shuffle_buf", type=int, default=256)
@@ -1046,41 +1390,129 @@ def main():
     grad_ckpt_val = {"none": False, "half": "half", "full": True}[args.grad_ckpt]
     hf_token = get_token()
 
-    # 1. Setup data source (Zero-disk Danbooru2026 streaming OR pre-cached WDS)
+    # 1. Setup data source (Zero-disk streaming: Danbooru2026 / Anima-gen / Dual-stream OR pre-cached WDS)
     danbooru_index: CompactDanbooruIndex | None = None
     croco: CroCoV2Encoder | None = None
-    use_local_tars = False
+    dan_use_local = False
+    dan_shards: list[str] = []
+    anima_use_local = False
+    anima_shards: list[str] = []
+    wds_shards: list[str] = []
     wds_dir: Path | None = None
+    dan_ratio = max(0.0, min(1.0, float(args.danbooru_ratio)))
+    if not args.hf_repo.strip() and not args.anima_local_dir.strip():
+        dan_ratio = 1.0
+    if not args.danbooru_repo.strip() and not args.danbooru_local_dir.strip():
+        dan_ratio = 0.0
+    need_danbooru = use_streaming and dan_ratio > 0.0
+    need_anima = use_streaming and dan_ratio < 1.0
 
     if use_streaming:
-        local_tars = list_local_tar_shards(args.danbooru_local_dir, args.start_shard, args.num_shards) if args.danbooru_local_dir else []
-        use_local_tars = len(local_tars) > 0
-        shard_paths = local_tars if use_local_tars else list_danbooru_shards(
-            args.danbooru_repo, args.start_shard, args.num_shards, hf_token
-        )
-        print(
-            f"[data] Mode: ZERO-DISK STREAMING from {'LOCAL ' + args.danbooru_local_dir if use_local_tars else args.danbooru_repo} "
-            f"({len(shard_paths)} shards, decode_workers={args.decode_workers}, cls_norm={args.cls_norm})",
-            flush=True,
-        )
-        danbooru_index = CompactDanbooruIndex.load_or_build(
-            Path(args.danbooru_index_dir),
-            danbooru_repo=args.danbooru_repo,
-            meta_parquet=args.danbooru_meta_parquet,
-            rating_filter=args.danbooru_rating,
-            min_score=args.danbooru_min_score,
-            min_year=args.danbooru_min_year,
-            hf_token=hf_token,
-        )
+        if need_danbooru:
+            local_tars = list_local_tar_shards(
+                args.danbooru_local_dir, args.danbooru_start_shard, args.danbooru_num_shards
+            ) if args.danbooru_local_dir else []
+            dan_use_local = len(local_tars) > 0
+            dan_shards = local_tars if dan_use_local else list_danbooru_shards(
+                args.danbooru_repo, args.danbooru_start_shard, args.danbooru_num_shards, hf_token
+            )
+            danbooru_index = CompactDanbooruIndex.load_or_build(
+                Path(args.danbooru_index_dir),
+                danbooru_repo=args.danbooru_repo,
+                meta_parquet=args.danbooru_meta_parquet,
+                rating_filter=args.danbooru_rating,
+                min_score=args.danbooru_min_score,
+                min_year=args.danbooru_min_year,
+                hf_token=hf_token,
+            )
+        if need_anima:
+            anima_use_local, anima_shards = list_anima_shards(
+                args.hf_repo,
+                local_dir=args.anima_local_dir,
+                start_shard=args.start_shard,
+                num_shards=args.num_shards,
+                hf_token=hf_token,
+            )
+
+        if need_danbooru and need_anima:
+            print(
+                f"[data] Mode: DUAL-STREAM (danbooru_ratio={dan_ratio:.2f}) | "
+                f"Danbooru={len(dan_shards)} shards (min_score={args.danbooru_min_score}) + "
+                f"Anima={len(anima_shards)} shards (+{args.anima_tag or 'none'}) | cls_norm={args.cls_norm}",
+                flush=True,
+            )
+        elif need_danbooru:
+            print(
+                f"[data] Mode: DANBOORU-ONLY STREAMING ({len(dan_shards)} shards, "
+                f"min_score={args.danbooru_min_score}, decode_workers={args.decode_workers}, cls_norm={args.cls_norm})",
+                flush=True,
+            )
+        else:
+            print(
+                f"[data] Mode: ANIMA-ONLY STREAMING ({len(anima_shards)} shards, "
+                f"+{args.anima_tag or 'none'}, decode_workers={args.decode_workers}, cls_norm={args.cls_norm})",
+                flush=True,
+            )
     else:
         wds_dir = Path(args.wds_dir)
-        shard_paths = list_local_tar_shards(wds_dir, args.start_shard, args.num_shards)
-        assert shard_paths, f"No pre-cached .tar shards found in {wds_dir}!"
+        wds_shards = list_local_tar_shards(wds_dir, args.start_shard, args.num_shards)
+        assert wds_shards, f"No pre-cached .tar shards found in {wds_dir}!"
         print(
-            f"[data] Mode: PRE-CACHED WDS ({len(shard_paths)} shards in {wds_dir}, "
+            f"[data] Mode: PRE-CACHED WDS ({len(wds_shards)} shards in {wds_dir}, "
             f"backend={'webdataset' if wds is not None else 'tarfile'}, cls_norm={args.cls_norm})",
             flush=True,
         )
+
+    def _make_stream_loader(seed: int, shuffle_buf: int, tag_shuffle: bool, tag_dropout: float):
+        dan_loader = None
+        anima_loader = None
+        if need_danbooru:
+            assert danbooru_index is not None
+            dan_loader = DanbooruRegStreamLoader(
+                source_shards=dan_shards,
+                use_local=dan_use_local,
+                danbooru_repo=args.danbooru_repo,
+                hf_token=hf_token,
+                index=danbooru_index,
+                batch_size=args.batch_size,
+                crop_size=args.crop_size,
+                min_side=args.min_side,
+                decode_workers=args.decode_workers,
+                shuffle_buf=shuffle_buf,
+                tag_shuffle=tag_shuffle,
+                tag_dropout=tag_dropout,
+                pin_memory=(device.type == "cuda"),
+                keep_source_cache=args.keep_source_cache,
+                seed=seed,
+            )
+        if need_anima:
+            anima_loader = AnimaRegStreamLoader(
+                source_shards=anima_shards,
+                use_local=anima_use_local,
+                hf_repo=args.hf_repo,
+                hf_token=hf_token,
+                batch_size=args.batch_size,
+                crop_size=args.crop_size,
+                min_side=args.min_side,
+                decode_workers=max(2, args.decode_workers // 2) if need_danbooru else args.decode_workers,
+                shuffle_buf=shuffle_buf,
+                tag_shuffle=tag_shuffle,
+                tag_dropout=tag_dropout,
+                required_tag=args.anima_tag,
+                pin_memory=(device.type == "cuda"),
+                keep_source_cache=args.keep_source_cache,
+                seed=seed + 131,
+            )
+        if dan_loader is not None and anima_loader is not None:
+            return DualRegStreamLoader(
+                anima_loader=anima_loader,
+                danbooru_loader=dan_loader,
+                danbooru_ratio=dan_ratio,
+                batch_size=args.batch_size,
+                pin_memory=(device.type == "cuda"),
+                seed=seed,
+            )
+        return dan_loader if dan_loader is not None else anima_loader
 
     # Validation prompts: explicit file > <wds_dir>/val_prompts.txt > built-in 12 real Danbooru2026 prompts
     prompts_file = args.val_prompts_file
@@ -1130,24 +1562,12 @@ def main():
     if use_streaming:
         stats_path = Path(args.stats_json) if args.stats_json else (out_dir / "cls_stats.json")
         if args.cls_norm == "stats" and not stats_path.is_file():
-            assert danbooru_index is not None and croco is not None
-            calib_loader = DanbooruRegStreamLoader(
-                source_shards=shard_paths,
-                use_local=use_local_tars,
-                danbooru_repo=args.danbooru_repo,
-                hf_token=hf_token,
-                index=danbooru_index,
-                batch_size=args.batch_size,
-                crop_size=args.crop_size,
-                croco_size=croco.img_size,
-                min_side=args.min_side,
-                decode_workers=args.decode_workers,
+            assert croco is not None
+            calib_loader = _make_stream_loader(
+                seed=args.seed + 77777,
                 shuffle_buf=args.batch_size * 4,
                 tag_shuffle=False,
                 tag_dropout=0.0,
-                pin_memory=(device.type == "cuda"),
-                keep_source_cache=args.keep_source_cache,
-                seed=args.seed + 77777,
             )
             cls_mean, cls_std, stats_meta = calibrate_stream_cls_stats(
                 calib_loader, croco, args.cls_calib_samples, stats_path, device, croco_model_name=args.croco_model
@@ -1206,9 +1626,12 @@ def main():
             name=args.wandb_run_name or None,
             config={
                 **vars(args),
-                "mode": "streaming" if use_streaming else "wds_precached",
+                "mode": "dual_stream" if (need_danbooru and need_anima) else ("streaming" if use_streaming else "wds_precached"),
+                "danbooru_ratio_effective": dan_ratio if use_streaming else None,
                 "te_layers_parsed": te_layers,
-                "num_shards_found": len(shard_paths),
+                "num_danbooru_shards": len(dan_shards),
+                "num_anima_shards": len(anima_shards),
+                "num_wds_shards": len(wds_shards),
             },
         )
 
@@ -1233,28 +1656,16 @@ def main():
     try:
         for epoch in range(args.start_epoch, args.epochs + 1):
             if use_streaming:
-                assert danbooru_index is not None and croco is not None
-                loader = DanbooruRegStreamLoader(
-                    source_shards=shard_paths,
-                    use_local=use_local_tars,
-                    danbooru_repo=args.danbooru_repo,
-                    hf_token=hf_token,
-                    index=danbooru_index,
-                    batch_size=args.batch_size,
-                    crop_size=args.crop_size,
-                    croco_size=croco.img_size,
-                    min_side=args.min_side,
-                    decode_workers=args.decode_workers,
+                assert croco is not None
+                loader = _make_stream_loader(
+                    seed=args.seed + epoch * 997,
                     shuffle_buf=args.shuffle_buf,
                     tag_shuffle=(not args.no_tag_shuffle),
                     tag_dropout=args.tag_dropout,
-                    pin_memory=(device.type == "cuda"),
-                    keep_source_cache=args.keep_source_cache,
-                    seed=args.seed + epoch * 997,
                 )
             else:
                 loader = build_reg_dataloader(
-                    shard_paths=shard_paths,
+                    shard_paths=wds_shards,
                     batch_size=args.batch_size,
                     crop_size=args.crop_size,
                     num_workers=args.num_workers,

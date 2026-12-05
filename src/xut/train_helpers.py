@@ -567,6 +567,33 @@ def list_danbooru_shards(
     return chosen
 
 
+def list_anima_shards(
+    hf_repo: str,
+    local_dir: str = "",
+    start_shard: int = 120,
+    num_shards: int = 80,
+    hf_token: str | None = None,
+) -> tuple[bool, list[str]]:
+    """List Anima-gen paired img+txt `.tar` shards from `local_dir` (if present) or HF `hf_repo`."""
+    if local_dir:
+        local_tars = list_local_tar_shards(local_dir, start_shard, num_shards)
+        if local_tars:
+            return True, local_tars
+    api = HfApi(token=hf_token)
+    all_files = [
+        f for f in api.list_repo_files(repo_id=hf_repo, repo_type="dataset")
+        if f.endswith(".tar") and ("data-" in f or "shard" in f)
+    ]
+    chosen = filter_shard_range(all_files, start_shard, num_shards)
+    if not chosen and num_shards <= 0:
+        chosen = sorted(all_files)
+    assert chosen, (
+        f"No .tar shards found in {hf_repo} for range [{start_shard:04d}..{start_shard + num_shards - 1:04d}]! "
+        f"(Total tar files in repo: {len(all_files)})"
+    )
+    return False, chosen
+
+
 def download_tar_xet(hf_repo: str, rel_path: str, hf_token: str | None) -> str:
     return hf_hub_download(repo_id=hf_repo, filename=rel_path, repo_type="dataset", token=hf_token)
 
