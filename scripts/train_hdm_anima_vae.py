@@ -333,9 +333,18 @@ class ZeroDiskImageStream:
         self.seed = int(seed)
         self.hf_token = hf_token
 
-        self.danbooru_shards = list_danbooru_shards(danbooru_repo, hf_token) if self.danbooru_ratio > 0.0 else []
+        self.danbooru_shards = (
+            list_danbooru_shards(danbooru_repo, hf_token=hf_token)
+            if self.danbooru_ratio > 0.0
+            else []
+        )
         self.anima_shards = (
-            list_anima_shards(anima_repo, anima_start_shard, anima_num_shards, hf_token)
+            list_anima_shards(
+                anima_repo,
+                start_shard=anima_start_shard,
+                num_shards=anima_num_shards,
+                hf_token=hf_token,
+            )[1]
             if self.danbooru_ratio < 1.0 and anima_repo
             else []
         )
@@ -348,13 +357,11 @@ class ZeroDiskImageStream:
     def _decode_one(self, img_bytes: bytes, raw_cap: str, req_tag: str | None):
         try:
             img = composite_rgb(Image.open(io.BytesIO(img_bytes)))
-            crop, y0, x0, full_h, full_w = shifted_square_crop_pil(img, crop_size=self.crop_size)
-            arr = np.asarray(crop, dtype=np.uint8)
-            u8 = torch.from_numpy(arr).permute(2, 0, 1).contiguous()
+            u8, pos_map, log_ar = shifted_square_crop_pil(img, crop_size=self.crop_size)
             cap = "" if random.random() < self.cfg_drop else normalize_anima_caption(
                 raw_cap, tag_shuffle=self.tag_shuffle, tag_dropout=self.tag_dropout, required_tag=req_tag
             )
-            return (u8, y0, x0, full_h, full_w, cap)
+            return (u8, pos_map, log_ar, cap)
         except Exception:
             return None
 
@@ -479,12 +486,10 @@ class ZeroDiskImageStream:
             if len(buf) >= max(self.shuffle_buf, self.batch_size):
                 batch_items = [buf.pop(rng.randrange(len(buf))) for _ in range(self.batch_size)]
                 u8 = torch.stack([b[0] for b in batch_items], dim=0).pin_memory()
-                y0 = [b[1] for b in batch_items]
-                x0 = [b[2] for b in batch_items]
-                fh = [b[3] for b in batch_items]
-                fw = [b[4] for b in batch_items]
-                caps = [b[5] for b in batch_items]
-                yield u8, y0, x0, fh, fw, caps
+                pos_map = torch.stack([b[1] for b in batch_items], dim=0).pin_memory()
+                log_ar = torch.tensor([b[2] for b in batch_items], dtype=torch.float32).pin_memory()
+                caps = [b[3] for b in batch_items]
+                yield u8, pos_map, log_ar, caps
 
 
 # ---------------------------------------------------------------------------
@@ -833,7 +838,7 @@ def main():
     optimizer.zero_grad(set_to_none=True)
 
     try:
-        for u8_cpu, y0_list, x0_list, fh_list, fw_list, caps in stream.batches(stop_evt):
+        for u8_cpu, pos_cpu, ar_cpu, caps in stream.batches(stop_evt):
             # Transition Stage 1 -> Stage 2 automatically
             if stage == 1 and global_step >= args.warmup_backbone_steps:
                 _save_ckpt(f"stage1_end_step_{global_step:06d}")
@@ -857,19 +862,8 @@ def main():
             z0 = encode_wan_u8(wan_vae, u8, wan_mean, wan_std, amp_dtype, sample_mode="sample", chunk=args.vae_chunk)
             bsz = z0.shape[0]
             ctx = encode_hdm_text(text_encoder, tokenizer, caps, device, amp_dtype)
-
-            pos_map = torch.stack(
-                [
-                    get_cached_cropped_pos(args.crop_size, y0, x0, fh, fw, device=device, dtype=amp_dtype)
-                    for y0, x0, fh, fw in zip(y0_list, x0_list, fh_list, fw_list)
-                ],
-                dim=0,
-            )
-            log_ar = torch.tensor(
-                [math.log(float(fw) / float(fh)) for fw, fh in zip(fw_list, fh_list)],
-                device=device,
-                dtype=amp_dtype,
-            )
+            pos_map = pos_cpu.to(device=device, dtype=amp_dtype, non_blocking=True)
+            log_ar = ar_cpu.to(device=device, dtype=amp_dtype, non_blocking=True)
 
             t = torch.sigmoid(torch.randn((bsz,), device=device, dtype=torch.float32)).clamp(1e-4, 1.0 - 1e-4)
             noise = torch.randn_like(z0)
