@@ -3,30 +3,22 @@ set -euo pipefail
 
 mkdir -p /data /data/hf_cache /data/outputs/hdm_v2
 
-# Pull latest repo changes and ensure pyarrow is installed (for Danbooru2026 parquet index)
-git -C /data/HDM pull origin main || true
-python3 -c "import pyarrow" 2>/dev/null || pip install -q pyarrow
+# 1. Clone repo on a brand new Space (or pull latest if already cloned)
+if [[ ! -d /data/HDM/.git ]]; then
+    git clone --depth 1 https://github.com/nruaif/HDM.git /data/HDM
+else
+    git -C /data/HDM pull origin main || true
+fi
 
-# v2 dataset generation block (80 disjoint shards: 0120..0199) — uncomment on a gen pod
-#(
-#    cd /data && \
-#    HF_XET_HIGH_PERFORMANCE=1 \
-#    HF_HOME=/data/hf_cache \
-#    exec python3 -u /data/HDM/scripts/runpod_gen_anima_wds_v2.py \
-#        --hf-repo Shio-Koube/Anima-gen \
-#        --start-shard 120 \
-#        --num-shards 80 \
-#        --shard-size 15000 \
-#        --steps 8 \
-#        --batch-size 64 \
-#        --cfg 1.0 \
-#        --vae-chunk 16 \
-#        --work-dir /data/anima_wds
-#) >> /data/gen_anima_v2.log 2>&1 &
+# 2. Ensure required Python packages exist on fresh Space
+python3 -c "import pyarrow, webdataset" 2>/dev/null || pip install -q pyarrow webdataset
 
-# Auto-resume HDM v2 from latest checkpoint (overrides --init_ckpt_local once saved)
+# (Optional) Restore previous checkpoints from HF bucket on a brand new Space:
+# HF_XET_HIGH_PERFORMANCE=1 hf buckets sync hf://buckets/Shio-Koube/Notebook2-storage /data/ || true
+
+# 3. Auto-resume HDM v2 if latest ckpt exists, otherwise start from vanilla base KBlueLeaf/HDM-xut-340M-anime
 OUT_DIR="/data/outputs/hdm_v2"
-RESUME_ARGS=()
+CKPT_ARGS=()
 if [[ -f "$OUT_DIR/hdm_v2_latest.safetensors" ]]; then
     START_EP=1
     START_STEP=0
@@ -41,53 +33,60 @@ next_ep = ep + 1 if tag.startswith("epoch_") else max(1, ep)
 print(next_ep, st)
 ' "$OUT_DIR/train_state.json")
     fi
-    RESUME_ARGS=(
+    CKPT_ARGS=(
         --resume "$OUT_DIR/hdm_v2_latest.safetensors"
         --start_epoch "$START_EP"
         --start_step "$START_STEP"
     )
     echo "Auto-resuming HDM v2 from $OUT_DIR/hdm_v2_latest.safetensors (start_epoch=$START_EP, start_step=$START_STEP)"
+else
+    echo "Initializing vanilla HDM v2 from base KBlueLeaf/HDM-xut-340M-anime (no MMDiT, single-layer Qwen3)"
 fi
 
-# Run EQ-SDXL 4ch Pure Rectified Flow + Shifted Square Crop v2 training
-# Dual-stream: 50% Shio-Koube/Anima-gen (shards 120..199, +anima_generated) + 50% nyanko-devs/danbooru2026
+# 4. Run vanilla HDM v2 1024px Danbooru-only training in background (save + val every 60 mins)
 (
     cd /data && \
     PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
     HF_XET_HIGH_PERFORMANCE=1 \
     HF_HOME=/data/hf_cache \
     exec python3 -u /data/HDM/scripts/train_hdm_v2.py \
+        --hdm_repo KBlueLeaf/HDM-xut-340M-anime \
+        --init_ckpt_repo "" \
+        --mmdit_layers 0 \
+        --te_layers 28 \
         --hf_repo Shio-Koube/Anima-gen \
         --start_shard 120 \
         --num_shards 80 \
         --anima_tag anima_generated \
         --danbooru_repo nyanko-devs/danbooru2026 \
-        --danbooru_ratio 0.5 \
+        --danbooru_ratio 1 \
+        --danbooru_min_score 0 \
         --danbooru_index_dir /tmp/danbooru2026_anima_index \
-        --init_ckpt_local /data/outputs/hdm_eqsdxl_arch_ablation/hdm_eqsdxl_step_274872.safetensors \
-        --crop_size 512 \
-        --mmdit_layers 4 \
-        --mmdit_separate_attn \
-        --te_layers 10,19,28 \
-        --batch_size 16 \
+        --crop_size 1024 \
+        --val_res 1024 \
+        --val_tread_gamma2 0 \
+        --lr 0.1 \
+        --batch_size 8 \
         --grad_accum 1 \
+        --decode_workers 8 \
         --epochs 100 \
+        --activation_memory_budget 0.5 \
         --val_every 0 \
         --val_every_minutes 60 \
+        --val_num_prompts 12 \
         --save_every 1 \
         --save_every_minutes 60 \
         --keep_last_n 3 \
         --save_dtype bf16 \
-        --val_num_prompts 12 \
+        --log_every 8 \
         --out_dir "$OUT_DIR" \
-        --activation_memory_budget 1 \
         --wandb_project hdm-v2 \
-        --wandb_run_name eqsdxl-mmdit4-te3-crop-dual-anima120_199-danbooru \
-        ${RESUME_ARGS[@]+"${RESUME_ARGS[@]}"}
+        --wandb_run_name eqsdxl-base-vanilla-1024-danbooru1 \
+        ${CKPT_ARGS[@]+"${CKPT_ARGS[@]}"}
 ) >> /data/train_hdm_v2.log 2>&1 &
-echo "Started HDM v2 training job (PID $!) logging to /data/train_hdm_v2.log"
+echo "Started vanilla HDM v2 training job (PID $!) logging to /data/train_hdm_v2.log"
 
-# Sync /data to HF bucket every 30 minutes in the background
+# 5. Sync /data to HF bucket every 30 minutes
 (
     while true; do
         echo "[$(date -Is)] Syncing /data -> hf://buckets/Shio-Koube/Notebook2-storage"
@@ -98,6 +97,6 @@ echo "Started HDM v2 training job (PID $!) logging to /data/train_hdm_v2.log"
 ) >> /tmp/hf_sync.log 2>&1 &
 echo "Started HF bucket sync loop (PID $!) logging to /tmp/hf_sync.log"
 
-# Launch Jupyter server immediately in the foreground
+# 6. Launch Jupyter server in foreground
 cd "$HOME/app"
 exec ./start_server.sh
