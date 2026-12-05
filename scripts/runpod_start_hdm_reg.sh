@@ -43,7 +43,7 @@ else
     echo "Initializing HDM-REG from base KBlueLeaf/HDM-xut-340M-anime + MMDiT4 + 3-layer Qwen3 + CroCo CLS x-pred"
 fi
 
-# 4. Run zero-disk Danbooru2026 streaming HDM-REG training in background (save + val every 60 mins)
+# 4. Run dual-stream (50% Anima-gen + 50% Danbooru2026) HDM-REG training in background (save + val every 60 mins)
 (
     cd /data && \
     PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
@@ -55,7 +55,7 @@ fi
         --num_shards 80 \
         --anima_tag anima_generated \
         --danbooru_repo nyanko-devs/danbooru2026 \
-        --danbooru_ratio 0.9 \
+        --danbooru_ratio 0.5 \
         --danbooru_min_score 0 \
         --danbooru_index_dir /tmp/danbooru2026_anima_index \
         --croco_cache_dir /data/hf_cache/croco \
@@ -70,13 +70,14 @@ fi
         --cls_calib_samples 1024 \
         --cls_loss_weight 0.05 \
         --cls_lr 1e-4 \
-        --batch_size 16 \
-        --grad_accum 1 \
+        --lr 0.1 \
+        --batch_size 32 \
+        --grad_accum 8 \
         --decode_workers 8 \
         --shuffle_buf 256 \
         --epochs 100 \
         --compile \
-        --activation_memory_budget 1 \
+        --activation_memory_budget 0.5 \
         --val_every 0 \
         --val_every_minutes 60 \
         --val_num_prompts 12 \
@@ -84,6 +85,7 @@ fi
         --save_every_minutes 60 \
         --keep_last_n 3 \
         --save_dtype bf16 \
+        --log_every 1 \
         --out_dir "$OUT_DIR" \
         --wandb_project hdm-reg \
         --wandb_run_name eqsdxl-base-mmdit4-te3-croco-reg-xpred-stream \
