@@ -734,13 +734,20 @@ def hdm_euler_cfg_sample(
     cfg_scale: float,
     tread_gamma2: float,
     amp_dtype: torch.dtype,
-) -> torch.Tensor:
+    sde_noise_scale: float = 0.0,
+    record_traj_range: tuple[float, float] | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, list[tuple[float, torch.Tensor]]]:
     device = z.device
     b = z.shape[0]
     x = z.float().clone()
     dt = 1.0 / float(num_steps)
     t_val = 1.0
-    for _ in range(num_steps):
+    traj_snaps: list[tuple[float, torch.Tensor]] = []
+    for step_i in range(num_steps):
+        if record_traj_range is not None:
+            t_lo, t_hi = record_traj_range
+            if t_lo <= t_val <= t_hi:
+                traj_snaps.append((float(t_val), x.to(torch.float16).cpu()))
         t = torch.full((b,), t_val, device=device, dtype=amp_dtype)
         with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
             cond = model(
@@ -753,8 +760,20 @@ def hdm_euler_cfg_sample(
                 vel = uncond + cfg_scale * (cond - uncond)
             else:
                 vel = cond
-        x = x - dt * vel
-        t_val -= dt
+        t_next = max(0.0, t_val - dt)
+        if sde_noise_scale > 0.0 and t_next > 1e-4 and step_i < num_steps - 1:
+            # Marginal-preserving reverse Flow-Matching SDE (t: 1 -> 0):
+            # eps_hat = x + (1 - t) * vel, score = -eps_hat / t
+            # dx = -(vel + (g^2 / (2t)) * eps_hat) dt + g * sqrt(dt) * xi
+            g_t = float(sde_noise_scale) * min(2.0, math.sqrt(t_val / max(1.0 - t_val, 0.05)))
+            eps_hat = x + (1.0 - t_val) * vel
+            drift = vel + (0.5 * g_t * g_t / max(t_val, 1e-4)) * eps_hat
+            x = x - dt * drift + (g_t * math.sqrt(dt)) * torch.randn_like(x)
+        else:
+            x = x - dt * vel
+        t_val = t_next
+    if record_traj_range is not None:
+        return x, traj_snaps
     return x
 
 
@@ -880,9 +899,14 @@ def parse_args():
     p.add_argument("--ar_jitter", type=float, default=0.08, help="Slight random log-AR jitter around dataset AR")
 
     # On-Policy rollout & training schedule
-    p.add_argument("--student_steps", type=int, default=20, help="Student Euler rollout steps")
+    p.add_argument("--student_steps", type=int, default=20, help="Student rollout steps")
     p.add_argument("--student_cfg", type=float, default=4.5, help="Student rollout CFG scale")
     p.add_argument("--student_tread_gamma2", type=float, default=0.0)
+    p.add_argument("--sde_noise_scale", type=float, default=0.15, help="Flow-OPD reverse-SDE exploration scale (0.0 = pure ODE)")
+    p.add_argument("--opd_trajectory_ratio", type=float, default=0.5, help="Fraction of training batch supervised on exact visited student states x_t")
+    p.add_argument("--opd_traj_tmin", type=float, default=0.40, help="Min timestep t for exact-state implied velocity (x_t - z0_tea)/t")
+    p.add_argument("--opd_traj_tmax", type=float, default=0.95, help="Max timestep t for exact-state implied velocity (x_t - z0_tea)/t")
+    p.add_argument("--mar_weight", type=float, default=0.05, help="Manifold Anchor Regularization weight against frozen base HDM (0.0 disables)")
     p.add_argument("--rollout_pool_size", type=int, default=32, help="Prompts rolled out + refined per OPD cycle")
     p.add_argument("--rollout_batch_size", type=int, default=8, help="Batch size for student rollout & Anima refine")
     p.add_argument("--train_batch_size", type=int, default=8, help="Microbatch size during HDM training phase")
@@ -965,9 +989,9 @@ def main():
     eq_vae.eval().requires_grad_(False)
     eq_mean, eq_std = get_eq_sdxl_stats(eq_vae, device, amp_dtype)
 
-    # 3. Load HDM-340M student
+    # 3. Load HDM-340M student (+ optional frozen BF16 Manifold Anchor model for MAR)
     init_local = args.init_ckpt_local
-    if not args.resume and not init_local and args.init_ckpt_repo and args.init_ckpt_file:
+    if not init_local and args.init_ckpt_repo and args.init_ckpt_file:
         init_local = hf_hub_download(args.init_ckpt_repo, args.init_ckpt_file, token=hf_token)
     use_grad_ckpt = args.grad_ckpt and not args.no_grad_ckpt
     model = load_hdm_eqsdxl(
@@ -975,7 +999,7 @@ def main():
         device=device,
         grad_ckpt=use_grad_ckpt,
         resume_path=args.resume,
-        init_ckpt_local=init_local,
+        init_ckpt_local="" if args.resume else init_local,
         hf_token=hf_token,
         mmdit_layers=args.mmdit_layers,
         te_layers=te_layers,
@@ -983,6 +1007,23 @@ def main():
         tread_grid_size=args.tread_grid_size,
         tread_rate=args.tread_rate,
     )
+    anchor_model: XUDiT | None = None
+    if args.mar_weight > 0.0:
+        print(f"[mar] Loading frozen {amp_dtype} base HDM anchor (mar_weight={args.mar_weight})...", flush=True)
+        anchor_model = load_hdm_eqsdxl(
+            hdm_repo=args.hdm_repo,
+            device=device,
+            grad_ckpt=False,
+            resume_path="",
+            init_ckpt_local=init_local,
+            hf_token=hf_token,
+            mmdit_layers=args.mmdit_layers,
+            te_layers=te_layers,
+            te_num_hidden_layers=int(qwen_raw.config.num_hidden_layers),
+            tread_grid_size=args.tread_grid_size,
+            tread_rate=0.0,
+        ).to(device=device, dtype=amp_dtype)
+        anchor_model.eval().requires_grad_(False)
     optimizer = build_mup_optimizer(
         model, base_lr=args.lr, weight_decay=args.weight_decay, use_cuda=(device.type == "cuda")
     )
@@ -1074,15 +1115,22 @@ def main():
 
         model.eval()
         teacher.to_gpu()
-        # Store refined latents on CPU per bucket so training phase has max VRAM headroom
-        # Format: list of `(w, h, z_tea_cpu [N,4,H/8,W/8], raw_prompts)`
-        refined_pool: list[tuple[int, int, torch.Tensor, list[str]]] = []
+        # Store refined latents + optional visited student trajectory states on CPU per bucket
+        # Format: list of `(w, h, z_tea_cpu [N,4,H/8,W/8], traj_ts [K], traj_xs_cpu [K,N,4,H/8,W/8]|None, raw_prompts)`
+        refined_pool: list[tuple[int, int, torch.Tensor, list[float], torch.Tensor | None, list[str]]] = []
         sigmas_used: list[float] = []
         logged_pair_this_cycle = False
+        record_range = (
+            (args.opd_traj_tmin, args.opd_traj_tmax)
+            if args.opd_trajectory_ratio > 0.0
+            else None
+        )
 
         with torch.no_grad():
             for (bw, bh), raw_prompts in bucketed_prompts.items():
                 z_tea_chunks: list[torch.Tensor] = []
+                traj_ts_ref: list[float] = []
+                traj_xs_chunks: list[torch.Tensor] = []  # each `[K, bsz, 4, H/8, W/8]` fp16 CPU
                 pm_1 = _get_pos(bw, bh)
                 log_ar_val = math.log(float(bw) / float(bh))
 
@@ -1099,15 +1147,25 @@ def main():
                     pm = pm_1.expand(bsz, -1, -1)
                     log_ar = torch.full((bsz,), log_ar_val, device=device, dtype=amp_dtype)
 
-                    # 1) Student HDM rollout
+                    # 1) Student HDM rollout (optional SDE exploration + intermediate state capture)
                     z_noise = torch.randn((bsz, 4, bh // 8, bw // 8), device=device, dtype=torch.float32)
-                    z_stu = hdm_euler_cfg_sample(
+                    rollout_out = hdm_euler_cfg_sample(
                         model, z_noise, pos_emb, neg_emb, pm, log_ar,
                         num_steps=args.student_steps,
                         cfg_scale=args.student_cfg,
                         tread_gamma2=args.student_tread_gamma2,
                         amp_dtype=amp_dtype,
+                        sde_noise_scale=args.sde_noise_scale,
+                        record_traj_range=record_range,
                     )
+                    if record_range is not None:
+                        z_stu, snaps = rollout_out
+                        if snaps:
+                            if not traj_ts_ref:
+                                traj_ts_ref = [tv for tv, _ in snaps]
+                            traj_xs_chunks.append(torch.stack([xt for _, xt in snaps], dim=0))
+                    else:
+                        z_stu = rollout_out
 
                     # 2) Decode student -> GPU `[-1, 1]`
                     imgs_stu_m11 = decode_eq_sdxl_to_m11(eq_vae, z_stu, eq_mean, eq_std, chunk=args.vae_chunk)
@@ -1152,28 +1210,33 @@ def main():
                     )
                     z_tea_chunks.append(z_tea.cpu())
 
-                refined_pool.append((bw, bh, torch.cat(z_tea_chunks, dim=0), raw_prompts))
+                traj_xs_cat = torch.cat(traj_xs_chunks, dim=1) if traj_xs_chunks else None
+                refined_pool.append((bw, bh, torch.cat(z_tea_chunks, dim=0), traj_ts_ref, traj_xs_cat, raw_prompts))
 
         teacher.to_cpu()
         t_rollout = time.time() - t_cycle0
 
         # ------------------------------------------------------------------
-        # Phase B: Train HDM-340M on the Refined On-Policy Targets
+        # Phase B: Hybrid Cross-VAE Flow-OPD + MAR Training on HDM-340M
         # ------------------------------------------------------------------
         model.train()
         optimizer.zero_grad(set_to_none=True)
         accum_cnt = 0
+        accum_losses: list[float] = []
+        accum_opd_losses: list[float] = []
+        accum_mar_losses: list[float] = []
         cycle_losses: list[float] = []
         t_train0 = time.time()
 
         for _ in range(args.train_epochs_per_cycle):
             rng.shuffle(refined_pool)
-            for bw, bh, z_all_cpu, raw_prompts in refined_pool:
+            for bw, bh, z_all_cpu, traj_ts, traj_xs_cpu, raw_prompts in refined_pool:
                 n_bkt = z_all_cpu.shape[0]
                 order = list(range(n_bkt))
                 rng.shuffle(order)
                 pm_1 = _get_pos(bw, bh)
                 log_ar_val = math.log(float(bw) / float(bh))
+                has_traj = (traj_xs_cpu is not None) and (len(traj_ts) > 0) and (args.opd_trajectory_ratio > 0.0)
 
                 for start in range(0, n_bkt, args.train_batch_size):
                     idxs = order[start : start + args.train_batch_size]
@@ -1197,12 +1260,25 @@ def main():
                     pm = pm_1.expand(bsz, -1, -1)
                     log_ar = torch.full((bsz,), log_ar_val, device=device, dtype=amp_dtype)
 
-                    # Unshifted Logit-Normal(0, 1) Rectified Flow
+                    # Default branch: Unshifted Logit-Normal(0, 1) Rectified Flow on z0_tea
                     t = torch.sigmoid(torch.randn((bsz,), device=device, dtype=torch.float32)).clamp(1e-4, 1.0 - 1e-4)
                     noise = torch.randn_like(z0)
                     t_4d = t.view(bsz, 1, 1, 1)
                     zt = (1.0 - t_4d) * z0 + t_4d * noise
                     v_target = noise - z0
+
+                    # Hybrid Cross-VAE Flow-OPD branch: exact visited student states x_{t_j}
+                    # with implied teacher velocity v_target = (x_{t_j} - z0_tea) / t_j
+                    if has_traj:
+                        n_snaps = len(traj_ts)
+                        for local_k, sample_i in enumerate(idxs):
+                            if rng.random() < args.opd_trajectory_ratio:
+                                snap_j = rng.randrange(n_snaps)
+                                tj = float(traj_ts[snap_j])
+                                x_tj = traj_xs_cpu[snap_j, sample_i].to(device=device, dtype=torch.float32)
+                                zt[local_k] = x_tj
+                                t[local_k] = tj
+                                v_target[local_k] = (x_tj - z0[local_k]) / max(tj, 1e-4)
 
                     with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
                         v_pred = model(
@@ -1213,9 +1289,31 @@ def main():
                             addon_info=log_ar,
                             tread_rate=args.tread_rate,
                         )
-                    loss = F.mse_loss(v_pred.float(), v_target)
+                    loss_opd = F.mse_loss(v_pred.float(), v_target)
+                    if anchor_model is not None and args.mar_weight > 0.0:
+                        with torch.no_grad(), torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+                            v_anchor = anchor_model(
+                                zt.to(amp_dtype),
+                                t.to(amp_dtype),
+                                ctx=ctx,
+                                pos_map=pm,
+                                addon_info=log_ar,
+                                tread_rate=0.0,
+                            ).float()
+                        loss_mar = F.mse_loss(v_pred.float(), v_anchor)
+                        loss = loss_opd + args.mar_weight * loss_mar
+                        mar_val = float(loss_mar.detach().item())
+                    else:
+                        loss = loss_opd
+                        mar_val = 0.0
+
                     (loss / float(args.grad_accum)).backward()
-                    cycle_losses.append(float(loss.detach().item()))
+                    tot_val = float(loss.detach().item())
+                    opd_val = float(loss_opd.detach().item())
+                    cycle_losses.append(tot_val)
+                    accum_losses.append(tot_val)
+                    accum_opd_losses.append(opd_val)
+                    accum_mar_losses.append(mar_val)
                     accum_cnt += 1
 
                     if accum_cnt >= args.grad_accum:
@@ -1226,14 +1324,18 @@ def main():
                         global_step += 1
 
                         if wandb_run is not None:
-                            wandb_run.log(
-                                {
-                                    "train/loss": cycle_losses[-1],
-                                    "train/grad_norm": float(grad_norm.item()) if torch.is_tensor(grad_norm) else float(grad_norm),
-                                    "opd/mean_sigma": float(np.mean(sigmas_used)) if sigmas_used else 0.0,
-                                },
-                                step=global_step,
-                            )
+                            log_dict = {
+                                "train/loss": float(np.mean(accum_losses)),
+                                "train/loss_opd": float(np.mean(accum_opd_losses)),
+                                "train/grad_norm": float(grad_norm.item()) if torch.is_tensor(grad_norm) else float(grad_norm),
+                                "opd/mean_sigma": float(np.mean(sigmas_used)) if sigmas_used else 0.0,
+                            }
+                            if args.mar_weight > 0.0:
+                                log_dict["train/loss_mar"] = float(np.mean(accum_mar_losses))
+                            wandb_run.log(log_dict, step=global_step)
+                        accum_losses.clear()
+                        accum_opd_losses.clear()
+                        accum_mar_losses.clear()
 
                         if global_step >= args.max_steps:
                             break
