@@ -909,7 +909,8 @@ def parse_args():
     p.add_argument("--val_cfg", type=float, default=4.5)
     p.add_argument("--val_every_minutes", type=float, default=30.0)
     p.add_argument("--val_step0", action="store_true")
-    p.add_argument("--pair_log_every_cycles", type=int, default=5, help="Save Student-vs-Teacher pair image every N cycles")
+    p.add_argument("--pair_log_every_cycles", type=int, default=0, help="If >0, save Student-vs-Teacher pair image every N cycles")
+    p.add_argument("--pair_log_every_minutes", type=float, default=30.0, help="Save Student-vs-Teacher pair image every N minutes (when --pair_log_every_cycles 0)")
     p.add_argument("--save_every_minutes", type=float, default=60.0)
     p.add_argument("--keep_last_n", type=int, default=3)
     p.add_argument("--save_dtype", type=str, default="bf16", choices=["fp32", "bf16", "fp16"])
@@ -1023,6 +1024,7 @@ def main():
     global_step = int(args.start_step)
     cycle_idx = 0
     last_val_t = time.time()
+    last_pair_t = 0.0
     last_save_t = time.time()
 
     def _save_ckpt(tag: str):
@@ -1123,11 +1125,13 @@ def main():
                     sigmas_used.append(actual_sigma)
 
                     # Optional side-by-side diagnostic pair image
-                    if (
-                        not logged_pair_this_cycle
-                        and args.pair_log_every_cycles > 0
-                        and (cycle_idx == 1 or cycle_idx % args.pair_log_every_cycles == 0)
-                    ):
+                    should_log_pair = False
+                    if not logged_pair_this_cycle:
+                        if args.pair_log_every_cycles > 0:
+                            should_log_pair = (cycle_idx == 1 or cycle_idx % args.pair_log_every_cycles == 0)
+                        elif args.pair_log_every_minutes > 0:
+                            should_log_pair = (last_pair_t == 0.0 or (time.time() - last_pair_t) >= args.pair_log_every_minutes * 60.0)
+                    if should_log_pair:
                         pair_path = out_dir / f"opd_pair_cycle_{cycle_idx:05d}_step_{global_step:06d}.jpg"
                         save_pair_comparison(
                             m11_to_pil(imgs_stu_m11[:4]),
@@ -1140,6 +1144,7 @@ def main():
                             import wandb
                             wandb_run.log({"opd/student_vs_teacher": wandb.Image(str(pair_path))}, step=global_step)
                         logged_pair_this_cycle = True
+                        last_pair_t = time.time()
 
                     # 4) Re-encode refined teacher image into EQ-SDXL latent space
                     z_tea = encode_eq_sdxl_from_m11(
