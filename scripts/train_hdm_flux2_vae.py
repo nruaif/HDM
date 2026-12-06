@@ -618,7 +618,7 @@ def parse_args():
     p.add_argument("--te_layers", type=str, default="28")
     p.add_argument("--tread_grid_size", type=int, default=4)
     p.add_argument("--tread_rate", type=float, default=0.5)
-    p.add_argument("--no_conv3x3_patch", action="store_true")
+    p.add_argument("--conv3x3_patch", action="store_true", help="Use Conv3x3+PixelShuffle instead of standard PatchEmbed/UnPatch")
 
     # Dataset streaming
     p.add_argument("--danbooru_repo", type=str, default="nyanko-devs/danbooru2026")
@@ -630,11 +630,11 @@ def parse_args():
     p.add_argument("--num_shards", type=int, default=80)
     p.add_argument("--anima_tag", type=str, default="anima_generated")
 
-    # 2-Stage Adaptation schedule
-    p.add_argument("--warmup_backbone_steps", type=int, default=500, help="Stage 1 steps: freeze backbone, train ONLY in_patch + out_patch")
-    p.add_argument("--patch_lr", type=float, default=1e-3, help="Stage 1 AdamW LR for in_patch + out_patch")
-    p.add_argument("--lr", type=float, default=0.1, help="Stage 2 muP base LR (0.1 for 512px, 0.02 for 1024px)")
-    p.add_argument("--stage2_lr_warmup", type=int, default=500, help="Linear LR warmup steps after unfreezing backbone")
+    # Optimization schedule (full end-to-end muP training by default, no warmup)
+    p.add_argument("--warmup_backbone_steps", type=int, default=0, help="Optional Stage 1 frozen-backbone steps (0 = disabled)")
+    p.add_argument("--patch_lr", type=float, default=1e-3, help="Optional Stage 1 AdamW LR when --warmup_backbone_steps > 0")
+    p.add_argument("--lr", type=float, default=0.1, help="muP base LR (0.1 for 512px, 0.02 for 1024px)")
+    p.add_argument("--stage2_lr_warmup", type=int, default=0, help="Optional linear LR warmup steps (0 = disabled)")
     p.add_argument("--weight_decay", type=float, default=0.01)
     p.add_argument("--grad_clip", type=float, default=1.0)
 
@@ -753,7 +753,7 @@ def main():
         tread_grid_size=args.tread_grid_size,
         tread_rate=args.tread_rate,
         in_channels=in_channels,
-        conv3x3_patch=(not args.no_conv3x3_patch),
+        conv3x3_patch=args.conv3x3_patch,
     )
 
     global_step = int(args.start_step)
@@ -842,9 +842,11 @@ def main():
 
             if stage == 1:
                 lr_scale = min(1.0, float(global_step + 1) / 100.0)
-            else:
+            elif args.stage2_lr_warmup > 0:
                 s2_step = max(0, global_step - args.warmup_backbone_steps)
-                lr_scale = min(1.0, float(s2_step + 1) / float(max(1, args.stage2_lr_warmup)))
+                lr_scale = min(1.0, float(s2_step + 1) / float(args.stage2_lr_warmup))
+            else:
+                lr_scale = 1.0
             for pg, base_lr in zip(optimizer.param_groups, base_group_lrs):
                 pg["lr"] = base_lr * lr_scale
 
