@@ -159,7 +159,7 @@ class EQSDXLToAnimaBridge(nn.Module):
         """
         def _decode_fn(z_in: torch.Tensor) -> torch.Tensor:
             z_raw = (z_in.float() * self.eq_std.float() + self.eq_mean.float()).to(eq_vae.dtype)
-            return eq_vae.decode(z_raw).sample.to(z_in.dtype)
+            return eq_vae.decode(z_raw).sample.clamp(-1.0, 1.0).to(z_in.dtype)
 
         if grad_ckpt and z_eq_norm.requires_grad:
             rgb_m11 = checkpoint(_decode_fn, z_eq_norm, use_reentrant=False)

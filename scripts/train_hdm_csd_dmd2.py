@@ -293,8 +293,10 @@ def parse_args():
     p.add_argument("--batch_size", type=int, default=4, help="Microbatch size per DMD2 step")
     p.add_argument("--grad_accum", type=int, default=4, help="Generator gradient accumulation")
     p.add_argument("--critic_steps", type=int, default=4, help="Fake-score LoRA critic steps per generator update")
-    p.add_argument("--dmd_tmin", type=float, default=0.05)
+    p.add_argument("--dmd_tmin", type=float, default=0.15)
     p.add_argument("--dmd_tmax", type=float, default=0.95)
+    p.add_argument("--t_shift", type=float, default=3.0, help="Flow-matching time shift for Anima critic/DMD2 timesteps (3.0 matches Anima)")
+    p.add_argument("--norm_floor", type=float, default=0.25, help="Floor on DMD2 denominator mean(|z0 - x0_real|) to prevent low-t speckle amplification")
     p.add_argument("--lr", type=float, default=0.02, help="Student muP base LR (lower for DMD2 stability)")
     p.add_argument("--critic_lr", type=float, default=2e-4, help="Fake-score LoRA AdamW LR")
     p.add_argument("--weight_decay", type=float, default=0.01)
@@ -479,6 +481,13 @@ def main():
                 return v_u + cfg * (v_c - v_u)
             return v_c
 
+    def _sample_shifted_t(bsz: int) -> torch.Tensor:
+        u = torch.empty((bsz,), device=device, dtype=torch.float32).uniform_(args.dmd_tmin, args.dmd_tmax)
+        if args.t_shift > 1.0:
+            s = float(args.t_shift)
+            return (s * u) / (1.0 + (s - 1.0) * u)
+        return u
+
     last_val_t = time.time()
     last_save_t = time.time()
     t_log = time.time()
@@ -511,7 +520,7 @@ def main():
                     prompt=raw_p, do_classifier_free_guidance=False, device=device, dtype=amp_dtype
                 )
 
-            t_c = torch.empty((bsz,), device=device, dtype=torch.float32).uniform_(args.dmd_tmin, args.dmd_tmax)
+            t_c = _sample_shifted_t(bsz)
             eps_c = torch.randn_like(z0_wan)
             zt_c = ((1.0 - t_c.view(bsz, 1, 1, 1)) * z0_wan + t_c.view(bsz, 1, 1, 1) * eps_c).unsqueeze(2)
             v_tgt = (eps_c - z0_wan).unsqueeze(2)
@@ -570,7 +579,7 @@ def main():
 
             # Compute score-centered DMD2 gradient in Anima Wan 16ch space (no grad through teacher/critic)
             with torch.no_grad():
-                t_g = torch.empty((bsz,), device=device, dtype=torch.float32).uniform_(args.dmd_tmin, args.dmd_tmax)
+                t_g = _sample_shifted_t(bsz)
                 eps_g = torch.randn_like(z0_wan)
                 t_4d = t_g.view(bsz, 1, 1, 1)
                 zt_wan = ((1.0 - t_4d) * z0_wan.detach() + t_4d * eps_g).unsqueeze(2)
@@ -585,9 +594,9 @@ def main():
                 v_fake = _anima_vel(zt_wan, t_g, anima_pos, None, pad_m, cfg=1.0)[:, :, 0]
                 x0_fake = zt_wan[:, :, 0] - t_4d * v_fake
 
-                # Exact DMD2 normalized score-centered gradient (Yin et al. 2024 Eq. 7)
-                norm_factor = (z0_wan.detach() - x0_real).abs().mean(dim=(1, 2, 3), keepdim=True).clamp(min=1e-4)
-                dmd_grad = ((x0_fake - x0_real) / norm_factor).clamp(-10.0, 10.0)
+                # Exact DMD2 normalized score-centered gradient with safe floor (prevents low-t speckle blowup)
+                norm_factor = (z0_wan.detach() - x0_real).abs().mean(dim=(1, 2, 3), keepdim=True).clamp(min=args.norm_floor)
+                dmd_grad = ((x0_fake - x0_real) / norm_factor).clamp(-5.0, 5.0)
                 target_z0 = (z0_wan.detach() - dmd_grad).detach()
                 g_grad_mags.append(float(dmd_grad.abs().mean().item()))
 
