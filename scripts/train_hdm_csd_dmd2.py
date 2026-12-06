@@ -27,6 +27,7 @@ import math
 import os
 import random
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -58,6 +59,7 @@ from xut.train_helpers import (
     build_mup_optimizer,
     cast_state_dict_floating,
     decode_eq_sdxl,
+    encode_eq_sdxl_u8,
     get_eq_sdxl_stats,
     load_hdm_eqsdxl,
     load_val_prompts,
@@ -72,6 +74,56 @@ from train_hdm_opd import (
     encode_hdm_text,
     get_ar_buckets,
 )
+from train_csd_bridge import ImageOnlyStream
+
+
+# ---------------------------------------------------------------------------
+# 1b. Full-DMD2 Spectral-Normed Latent PatchGAN Discriminator (4ch EQ-SDXL)
+# ---------------------------------------------------------------------------
+class _SNConvFiLM(nn.Module):
+    def __init__(self, in_ch: int, out_ch: int, t_dim: int, stride: int = 2):
+        super().__init__()
+        self.conv = nn.utils.spectral_norm(nn.Conv2d(in_ch, out_ch, kernel_size=4, stride=stride, padding=1))
+        self.film = nn.Linear(t_dim, out_ch * 2)
+        nn.init.zeros_(self.film.weight)
+        nn.init.zeros_(self.film.bias)
+
+    def forward(self, x: torch.Tensor, t_emb: torch.Tensor) -> torch.Tensor:
+        h = self.conv(x)
+        scale, shift = self.film(t_emb).chunk(2, dim=-1)
+        h = h * (1.0 + scale[:, :, None, None]) + shift[:, :, None, None]
+        return F.leaky_relu(h, 0.2, inplace=True)
+
+
+class LatentPatchDiscriminator(nn.Module):
+    """
+    Diffusion-GAN / DMD2 PatchGAN operating directly in 4ch EQ-SDXL latent space
+    on lightly noised latents `z_t = (1 - t) * z0 + t * eps` (`t in [0, gan_tmax]`).
+    Punishes Bridge-inversion speckles & blotches directly on `z0_stu` before the Bridge.
+    """
+
+    def __init__(self, in_ch: int = 4, base_ch: int = 128, t_dim: int = 128):
+        super().__init__()
+        self.t_mlp = nn.Sequential(
+            nn.Linear(1, t_dim),
+            nn.SiLU(),
+            nn.Linear(t_dim, t_dim),
+            nn.SiLU(),
+        )
+        self.blocks = nn.ModuleList([
+            _SNConvFiLM(in_ch, base_ch, t_dim, stride=2),          # 64 -> 32
+            _SNConvFiLM(base_ch, base_ch * 2, t_dim, stride=2),    # 32 -> 16
+            _SNConvFiLM(base_ch * 2, base_ch * 4, t_dim, stride=2),# 16 -> 8
+            _SNConvFiLM(base_ch * 4, base_ch * 4, t_dim, stride=2),# 8 -> 4
+        ])
+        self.head = nn.utils.spectral_norm(nn.Conv2d(base_ch * 4, 1, kernel_size=3, stride=1, padding=1))
+
+    def forward(self, z_t: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+        t_emb = self.t_mlp(t.view(-1, 1).to(z_t.dtype))
+        h = z_t
+        for blk in self.blocks:
+            h = blk(h, t_emb)
+        return self.head(h)
 
 
 # ---------------------------------------------------------------------------
@@ -304,6 +356,18 @@ def parse_args():
     p.add_argument("--tread_rate", type=float, default=0.0, help="Keep 0.0 for clean 4-step DMD2 gradients")
     p.add_argument("--max_steps", type=int, default=30000)
 
+    # Full DMD2 Real-Data Latent GAN Discriminator (4ch EQ-SDXL space)
+    p.add_argument("--gan_weight", type=float, default=0.03, help="Generator GAN loss weight (0.0 disables GAN)")
+    p.add_argument("--d_lr", type=float, default=2e-4, help="PatchGAN discriminator AdamW LR")
+    p.add_argument("--gan_tmax", type=float, default=0.25, help="Max diffusion-GAN noise level on 4ch latents")
+    p.add_argument("--r1_gamma", type=float, default=1.0, help="Lazy R1 gradient penalty gamma on real latents")
+    p.add_argument("--r1_every", type=int, default=16, help="Apply R1 penalty every N discriminator steps")
+    p.add_argument("--gan_danbooru_ratio", type=float, default=0.5, help="Real GAN data mix: 0.5 = 50/50 Danbooru2026 + Anima-gen")
+    p.add_argument("--gan_hf_repo", type=str, default="Shio-Koube/Anima-gen")
+    p.add_argument("--gan_start_shard", type=int, default=120)
+    p.add_argument("--gan_num_shards", type=int, default=80)
+    p.add_argument("--gan_decode_workers", type=int, default=4)
+
     # Logging, validation, checkpointing
     p.add_argument("--out_dir", type=str, default="/data/outputs/hdm_csd_dmd2_4step")
     p.add_argument("--val_prompts_file", type=str, default="")
@@ -404,6 +468,34 @@ def main():
     lora_params = inject_anima_fake_lora(anima_pipe.transformer, rank=args.lora_rank, alpha=args.lora_alpha)
     c_optim = torch.optim.AdamW(lora_params, lr=args.critic_lr, betas=(0.9, 0.99), weight_decay=0.0, fused=(device.type == "cuda"))
 
+    # 5. Optional Full-DMD2 4ch EQ-SDXL PatchGAN Discriminator + Real Image Stream
+    disc: LatentPatchDiscriminator | None = None
+    d_optim = None
+    real_stop_evt = threading.Event()
+    real_batch_iter = None
+    if args.gan_weight > 0.0:
+        disc = LatentPatchDiscriminator(in_ch=4, base_ch=128, t_dim=128).to(device)
+        d_optim = torch.optim.AdamW(disc.parameters(), lr=args.d_lr, betas=(0.0, 0.99), weight_decay=0.0, fused=(device.type == "cuda"))
+        print(
+            f"[gan] Enabled Full-DMD2 4ch Latent PatchGAN ({sum(p.numel() for p in disc.parameters())/1e6:.2f}M params, "
+            f"gan_weight={args.gan_weight}, gan_tmax={args.gan_tmax})",
+            flush=True,
+        )
+        real_stream = ImageOnlyStream(
+            danbooru_repo=args.danbooru_repo,
+            danbooru_ratio=args.gan_danbooru_ratio,
+            anima_repo=args.gan_hf_repo,
+            start_shard=args.gan_start_shard,
+            num_shards=args.gan_num_shards,
+            crop_size=args.target_res,
+            batch_size=args.batch_size,
+            decode_workers=args.gan_decode_workers,
+            shuffle_buf=128,
+            seed=args.seed + 777,
+            hf_token=hf_token,
+        )
+        real_batch_iter = real_stream.batches(real_stop_evt)
+
     if device.type == "cuda":
         print(f"[vram] Static resident VRAM (Student + Bridge + Shared Anima + LoRA): {torch.cuda.memory_allocated(device)/(1024**3):.2f} GB", flush=True)
 
@@ -491,159 +583,240 @@ def main():
     last_val_t = time.time()
     last_save_t = time.time()
     t_log = time.time()
-    print(f"[dmd2] Starting Stage 2 Cross-Space DMD2 loop at step={global_step}...", flush=True)
+    d_step_cnt = 0
+    print(f"[dmd2] Starting Stage 2 Full Cross-Space DMD2 loop at step={global_step}...", flush=True)
 
-    while global_step < args.max_steps:
-        # ------------------------------------------------------------------
-        # Phase 1: Train Fake-Score LoRA Critic (`--critic_steps` steps)
-        # ------------------------------------------------------------------
-        model.eval()
-        set_lora_enabled(anima_pipe.transformer, True)
-        critic_losses: list[float] = []
+    try:
+        while global_step < args.max_steps:
+            # ------------------------------------------------------------------
+            # Phase 1: Train Fake-Score LoRA Critic + 4ch Latent GAN Discriminator
+            # ------------------------------------------------------------------
+            model.eval()
+            set_lora_enabled(anima_pipe.transformer, True)
+            critic_losses: list[float] = []
+            d_losses: list[float] = []
+            d_real_accs: list[float] = []
+            d_fake_accs: list[float] = []
 
-        for _ in range(args.critic_steps):
-            bw, bh, raw_p, hdm_p = _sample_prompt_batch()
-            bsz = len(raw_p)
-            pm = _get_pos(bw, bh).expand(bsz, -1, -1)
-            log_ar = torch.full((bsz,), math.log(float(bw) / float(bh)), device=device, dtype=amp_dtype)
-            pad_m = torch.zeros((1, 1, bh, bw), device=device, dtype=amp_dtype)
+            for _ in range(args.critic_steps):
+                bw, bh, raw_p, hdm_p = _sample_prompt_batch()
+                bsz = len(raw_p)
+                pm = _get_pos(bw, bh).expand(bsz, -1, -1)
+                log_ar = torch.full((bsz,), math.log(float(bw) / float(bh)), device=device, dtype=amp_dtype)
+                pad_m = torch.zeros((1, 1, bh, bw), device=device, dtype=amp_dtype)
 
-            with torch.no_grad():
-                hdm_ctx = encode_hdm_text(text_encoder, tokenizer, hdm_p, device, amp_dtype)
+                with torch.no_grad():
+                    hdm_ctx = encode_hdm_text(text_encoder, tokenizer, hdm_p, device, amp_dtype)
+                    z_noise = torch.randn((bsz, 4, bh // 8, bw // 8), device=device, dtype=torch.float32)
+                    k_idx = rng.randrange(args.student_steps)
+                    z0_stu = student_4step_dmd2_rollout(
+                        model, z_noise, hdm_ctx, pm, log_ar, t_steps, grad_step_idx=k_idx, amp_dtype=amp_dtype, tread_rate=0.0
+                    )
+                    z0_wan = bridge.forward_with_vae(z0_stu.to(amp_dtype), eq_vae, grad_ckpt=False).float()
+                    anima_pos, _ = anima_pipe.encode_prompt(
+                        prompt=raw_p, do_classifier_free_guidance=False, device=device, dtype=amp_dtype
+                    )
+
+                # 1a) Fake-Score LoRA update in Wan 16ch space
+                t_c = _sample_shifted_t(bsz)
+                eps_c = torch.randn_like(z0_wan)
+                zt_c = ((1.0 - t_c.view(bsz, 1, 1, 1)) * z0_wan + t_c.view(bsz, 1, 1, 1) * eps_c).unsqueeze(2)
+                v_tgt = (eps_c - z0_wan).unsqueeze(2)
+
+                c_optim.zero_grad(set_to_none=True)
+                with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+                    v_fake = anima_pipe.transformer(
+                        hidden_states=zt_c.to(amp_dtype),
+                        timestep=t_c.to(amp_dtype),
+                        encoder_hidden_states=anima_pos,
+                        padding_mask=pad_m,
+                        return_dict=False,
+                    )[0].float()
+                c_loss = F.mse_loss(v_fake, v_tgt)
+                c_loss.backward()
+                torch.nn.utils.clip_grad_norm_(lora_params, args.grad_clip)
+                c_optim.step()
+                critic_losses.append(float(c_loss.detach().item()))
+
+                # 1b) Full-DMD2 4ch EQ-SDXL PatchGAN Discriminator update (reuses z0_stu!)
+                if disc is not None and d_optim is not None and real_batch_iter is not None:
+                    disc.train()
+                    disc.requires_grad_(True)
+                    u8_real = next(real_batch_iter).to(device, non_blocking=True)
+                    z0_real = encode_eq_sdxl_u8(eq_vae, u8_real, eq_mean, eq_std, amp_dtype, sample_mode="mode")
+                    if z0_real.shape[-2:] != z0_stu.shape[-2:]:
+                        z0_real = F.interpolate(z0_real, size=z0_stu.shape[-2:], mode="bilinear", align_corners=False)
+
+                    t_d = torch.empty((bsz,), device=device, dtype=torch.float32).uniform_(0.0, args.gan_tmax)
+                    t_d4 = t_d.view(bsz, 1, 1, 1)
+                    zt_real = (1.0 - t_d4) * z0_real + t_d4 * torch.randn_like(z0_real)
+                    zt_fake = (1.0 - t_d4) * z0_stu.detach() + t_d4 * torch.randn_like(z0_stu)
+
+                    do_r1 = (args.r1_gamma > 0.0) and (d_step_cnt % max(1, args.r1_every) == 0)
+                    if do_r1:
+                        zt_real = zt_real.detach().requires_grad_(True)
+
+                    d_optim.zero_grad(set_to_none=True)
+                    with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+                        logit_real = disc(zt_real.to(amp_dtype), t_d.to(amp_dtype)).float()
+                        logit_fake = disc(zt_fake.to(amp_dtype), t_d.to(amp_dtype)).float()
+                    d_loss = F.softplus(-logit_real).mean() + F.softplus(logit_fake).mean()
+                    if do_r1:
+                        r1_grad = torch.autograd.grad(
+                            outputs=logit_real.sum(), inputs=zt_real, create_graph=True, only_inputs=True
+                        )[0]
+                        r1_pen = 0.5 * args.r1_gamma * r1_grad.float().pow(2).flatten(1).sum(dim=1).mean()
+                        d_loss = d_loss + r1_pen
+                    d_loss.backward()
+                    torch.nn.utils.clip_grad_norm_(disc.parameters(), args.grad_clip)
+                    d_optim.step()
+                    d_step_cnt += 1
+                    d_losses.append(float(d_loss.detach().item()))
+                    d_real_accs.append(float((logit_real.detach() > 0).float().mean().item()))
+                    d_fake_accs.append(float((logit_fake.detach() < 0).float().mean().item()))
+
+            # ------------------------------------------------------------------
+            # Phase 2: Generator Update (Score-Centered Cross-Space DMD2 + GAN)
+            # ------------------------------------------------------------------
+            model.train()
+            if disc is not None:
+                disc.eval()
+                disc.requires_grad_(False)
+            g_optim.zero_grad(set_to_none=True)
+            g_losses: list[float] = []
+            g_dmd_losses: list[float] = []
+            g_gan_losses: list[float] = []
+            g_grad_mags: list[float] = []
+
+            for _ in range(args.grad_accum):
+                bw, bh, raw_p, hdm_p = _sample_prompt_batch()
+                bsz = len(raw_p)
+                pm = _get_pos(bw, bh).expand(bsz, -1, -1)
+                log_ar = torch.full((bsz,), math.log(float(bw) / float(bh)), device=device, dtype=amp_dtype)
+                pad_m = torch.zeros((1, 1, bh, bw), device=device, dtype=amp_dtype)
+
+                with torch.no_grad():
+                    hdm_ctx = encode_hdm_text(text_encoder, tokenizer, hdm_p, device, amp_dtype)
+                    anima_pos, anima_neg = anima_pipe.encode_prompt(
+                        prompt=raw_p,
+                        negative_prompt=[NEG_PROMPT_ANIMA_AESTHETIC] * bsz,
+                        do_classifier_free_guidance=(args.teacher_cfg > 1.0),
+                        device=device,
+                        dtype=amp_dtype,
+                    )
+
+                # Student 4-step CFG=1 rollout (grad on random step k)
                 z_noise = torch.randn((bsz, 4, bh // 8, bw // 8), device=device, dtype=torch.float32)
                 k_idx = rng.randrange(args.student_steps)
                 z0_stu = student_4step_dmd2_rollout(
-                    model, z_noise, hdm_ctx, pm, log_ar, t_steps, grad_step_idx=k_idx, amp_dtype=amp_dtype, tread_rate=0.0
-                )
-                z0_wan = bridge.forward_with_vae(z0_stu.to(amp_dtype), eq_vae, grad_ckpt=False).float()
-                anima_pos, _ = anima_pipe.encode_prompt(
-                    prompt=raw_p, do_classifier_free_guidance=False, device=device, dtype=amp_dtype
+                    model, z_noise, hdm_ctx, pm, log_ar, t_steps,
+                    grad_step_idx=k_idx, amp_dtype=amp_dtype, tread_rate=args.tread_rate,
                 )
 
-            t_c = _sample_shifted_t(bsz)
-            eps_c = torch.randn_like(z0_wan)
-            zt_c = ((1.0 - t_c.view(bsz, 1, 1, 1)) * z0_wan + t_c.view(bsz, 1, 1, 1) * eps_c).unsqueeze(2)
-            v_tgt = (eps_c - z0_wan).unsqueeze(2)
+                # Differentiable cross-space bridge (grad-checkpointed EQ-SDXL decoder -> projector)
+                with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+                    z0_wan = bridge.forward_with_vae(z0_stu.to(amp_dtype), eq_vae, grad_ckpt=True).float()
 
-            c_optim.zero_grad(set_to_none=True)
-            with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
-                v_fake = anima_pipe.transformer(
-                    hidden_states=zt_c.to(amp_dtype),
-                    timestep=t_c.to(amp_dtype),
-                    encoder_hidden_states=anima_pos,
-                    padding_mask=pad_m,
-                    return_dict=False,
-                )[0].float()
-            c_loss = F.mse_loss(v_fake, v_tgt)
-            c_loss.backward()
-            torch.nn.utils.clip_grad_norm_(lora_params, args.grad_clip)
-            c_optim.step()
-            critic_losses.append(float(c_loss.detach().item()))
+                # Compute score-centered DMD2 gradient in Anima Wan 16ch space (no grad through teacher/critic)
+                with torch.no_grad():
+                    t_g = _sample_shifted_t(bsz)
+                    eps_g = torch.randn_like(z0_wan)
+                    t_4d = t_g.view(bsz, 1, 1, 1)
+                    zt_wan = ((1.0 - t_4d) * z0_wan.detach() + t_4d * eps_g).unsqueeze(2)
 
-        # ------------------------------------------------------------------
-        # Phase 2: Generator Update (Score-Centered Cross-Space DMD2)
-        # ------------------------------------------------------------------
-        model.train()
-        g_optim.zero_grad(set_to_none=True)
-        g_losses: list[float] = []
-        g_grad_mags: list[float] = []
+                    # Real teacher (LoRA OFF, CFG ON)
+                    set_lora_enabled(anima_pipe.transformer, False)
+                    v_real = _anima_vel(zt_wan, t_g, anima_pos, anima_neg, pad_m, cfg=args.teacher_cfg)[:, :, 0]
+                    x0_real = zt_wan[:, :, 0] - t_4d * v_real
 
-        for _ in range(args.grad_accum):
-            bw, bh, raw_p, hdm_p = _sample_prompt_batch()
-            bsz = len(raw_p)
-            pm = _get_pos(bw, bh).expand(bsz, -1, -1)
-            log_ar = torch.full((bsz,), math.log(float(bw) / float(bh)), device=device, dtype=amp_dtype)
-            pad_m = torch.zeros((1, 1, bh, bw), device=device, dtype=amp_dtype)
+                    # Fake critic (LoRA ON, CFG OFF)
+                    set_lora_enabled(anima_pipe.transformer, True)
+                    v_fake = _anima_vel(zt_wan, t_g, anima_pos, None, pad_m, cfg=1.0)[:, :, 0]
+                    x0_fake = zt_wan[:, :, 0] - t_4d * v_fake
 
-            with torch.no_grad():
-                hdm_ctx = encode_hdm_text(text_encoder, tokenizer, hdm_p, device, amp_dtype)
-                anima_pos, anima_neg = anima_pipe.encode_prompt(
-                    prompt=raw_p,
-                    negative_prompt=[NEG_PROMPT_ANIMA_AESTHETIC] * bsz,
-                    do_classifier_free_guidance=(args.teacher_cfg > 1.0),
-                    device=device,
-                    dtype=amp_dtype,
+                    # Exact DMD2 normalized score-centered gradient with safe floor (prevents low-t speckle blowup)
+                    norm_factor = (z0_wan.detach() - x0_real).abs().mean(dim=(1, 2, 3), keepdim=True).clamp(min=args.norm_floor)
+                    dmd_grad = ((x0_fake - x0_real) / norm_factor).clamp(-5.0, 5.0)
+                    target_z0 = (z0_wan.detach() - dmd_grad).detach()
+                    g_grad_mags.append(float(dmd_grad.abs().mean().item()))
+
+                # Backprop DMD2 gradient (through Bridge) + 4ch GAN realism loss (direct on z0_stu!)
+                g_loss_dmd = 0.5 * F.mse_loss(z0_wan, target_z0)
+                if disc is not None and args.gan_weight > 0.0:
+                    t_dg = torch.empty((bsz,), device=device, dtype=torch.float32).uniform_(0.0, args.gan_tmax)
+                    t_dg4 = t_dg.view(bsz, 1, 1, 1)
+                    zt_stu_gan = (1.0 - t_dg4) * z0_stu + t_dg4 * torch.randn_like(z0_stu)
+                    with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+                        logit_g = disc(zt_stu_gan.to(amp_dtype), t_dg.to(amp_dtype)).float()
+                    g_loss_gan = F.softplus(-logit_g).mean()
+                    g_loss = g_loss_dmd + args.gan_weight * g_loss_gan
+                    g_gan_losses.append(float(g_loss_gan.detach().item()))
+                else:
+                    g_loss = g_loss_dmd
+                    g_gan_losses.append(0.0)
+
+                (g_loss / float(args.grad_accum)).backward()
+                g_losses.append(float(g_loss.detach().item()))
+                g_dmd_losses.append(float(g_loss_dmd.detach().item()))
+
+            g_gn = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+            g_optim.step()
+            g_optim.zero_grad(set_to_none=True)
+            global_step += 1
+
+            if global_step % args.log_every == 0 or global_step == 1:
+                dt = (time.time() - t_log) / float(args.log_every if global_step > 1 else 1)
+                t_log = time.time()
+                m_g = float(np.mean(g_losses))
+                m_dmd = float(np.mean(g_dmd_losses))
+                m_gan = float(np.mean(g_gan_losses))
+                m_c = float(np.mean(critic_losses))
+                m_d = float(np.mean(d_losses)) if d_losses else 0.0
+                m_racc = float(np.mean(d_real_accs)) if d_real_accs else 0.0
+                m_facc = float(np.mean(d_fake_accs)) if d_fake_accs else 0.0
+                m_gm = float(np.mean(g_grad_mags))
+                gn_v = float(g_gn.item()) if torch.is_tensor(g_gn) else float(g_gn)
+                peak_gb = (torch.cuda.max_memory_allocated(device) / (1024**3)) if device.type == "cuda" else 0.0
+                print(
+                    f"[step {global_step:06d}] g={m_g:.4f} (dmd={m_dmd:.4f} gan={m_gan:.3f}) | "
+                    f"c={m_c:.4f} | d={m_d:.3f} (r={m_racc:.2f} f={m_facc:.2f}) | "
+                    f"dmd_grad={m_gm:.3f} | g_gn={gn_v:.2f} | {dt:.2f}s/step | peak={peak_gb:.1f}GB",
+                    flush=True,
                 )
+                if wandb_run is not None:
+                    log_d = {
+                        "train/g_loss": m_g,
+                        "train/g_dmd": m_dmd,
+                        "train/c_loss": m_c,
+                        "train/dmd_grad": m_gm,
+                        "train/g_grad_norm": gn_v,
+                    }
+                    if disc is not None:
+                        log_d.update({
+                            "train/g_gan": m_gan,
+                            "train/d_loss": m_d,
+                            "train/d_real_acc": m_racc,
+                            "train/d_fake_acc": m_facc,
+                        })
+                    wandb_run.log(log_d, step=global_step)
 
-            # Student 4-step CFG=1 rollout (grad on random step k)
-            z_noise = torch.randn((bsz, 4, bh // 8, bw // 8), device=device, dtype=torch.float32)
-            k_idx = rng.randrange(args.student_steps)
-            z0_stu = student_4step_dmd2_rollout(
-                model, z_noise, hdm_ctx, pm, log_ar, t_steps,
-                grad_step_idx=k_idx, amp_dtype=amp_dtype, tread_rate=args.tread_rate,
-            )
-
-            # Differentiable cross-space bridge (grad-checkpointed EQ-SDXL decoder -> projector)
-            with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
-                z0_wan = bridge.forward_with_vae(z0_stu.to(amp_dtype), eq_vae, grad_ckpt=True).float()
-
-            # Compute score-centered DMD2 gradient in Anima Wan 16ch space (no grad through teacher/critic)
-            with torch.no_grad():
-                t_g = _sample_shifted_t(bsz)
-                eps_g = torch.randn_like(z0_wan)
-                t_4d = t_g.view(bsz, 1, 1, 1)
-                zt_wan = ((1.0 - t_4d) * z0_wan.detach() + t_4d * eps_g).unsqueeze(2)
-
-                # Real teacher (LoRA OFF, CFG ON)
-                set_lora_enabled(anima_pipe.transformer, False)
-                v_real = _anima_vel(zt_wan, t_g, anima_pos, anima_neg, pad_m, cfg=args.teacher_cfg)[:, :, 0]
-                x0_real = zt_wan[:, :, 0] - t_4d * v_real
-
-                # Fake critic (LoRA ON, CFG OFF)
-                set_lora_enabled(anima_pipe.transformer, True)
-                v_fake = _anima_vel(zt_wan, t_g, anima_pos, None, pad_m, cfg=1.0)[:, :, 0]
-                x0_fake = zt_wan[:, :, 0] - t_4d * v_fake
-
-                # Exact DMD2 normalized score-centered gradient with safe floor (prevents low-t speckle blowup)
-                norm_factor = (z0_wan.detach() - x0_real).abs().mean(dim=(1, 2, 3), keepdim=True).clamp(min=args.norm_floor)
-                dmd_grad = ((x0_fake - x0_real) / norm_factor).clamp(-5.0, 5.0)
-                target_z0 = (z0_wan.detach() - dmd_grad).detach()
-                g_grad_mags.append(float(dmd_grad.abs().mean().item()))
-
-            # Backprop DMD2 gradient through frozen Bridge -> HDM-340M
-            g_loss = 0.5 * F.mse_loss(z0_wan, target_z0)
-            (g_loss / float(args.grad_accum)).backward()
-            g_losses.append(float(g_loss.detach().item()))
-
-        g_gn = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-        g_optim.step()
-        g_optim.zero_grad(set_to_none=True)
-        global_step += 1
-
-        if global_step % args.log_every == 0 or global_step == 1:
-            dt = (time.time() - t_log) / float(args.log_every if global_step > 1 else 1)
-            t_log = time.time()
-            m_g = float(np.mean(g_losses))
-            m_c = float(np.mean(critic_losses))
-            m_gm = float(np.mean(g_grad_mags))
-            gn_v = float(g_gn.item()) if torch.is_tensor(g_gn) else float(g_gn)
-            peak_gb = (torch.cuda.max_memory_allocated(device) / (1024**3)) if device.type == "cuda" else 0.0
-            print(
-                f"[step {global_step:06d}] g_loss={m_g:.4f} | c_loss={m_c:.4f} | "
-                f"dmd_grad={m_gm:.3f} | g_gn={gn_v:.2f} | {dt:.2f}s/step | peak={peak_gb:.1f}GB",
-                flush=True,
-            )
-            if wandb_run is not None:
-                wandb_run.log(
-                    {"train/g_loss": m_g, "train/c_loss": m_c, "train/dmd_grad": m_gm, "train/g_grad_norm": gn_v},
-                    step=global_step,
+            now = time.time()
+            if args.val_every_minutes > 0 and (now - last_val_t) >= args.val_every_minutes * 60.0:
+                gp = run_validation(
+                    model, text_encoder, tokenizer, eq_vae, eq_mean, eq_std, out_dir, global_step,
+                    device, amp_dtype, val_prompts, t_steps=t_steps, resolution=args.target_res, seed=args.seed,
                 )
+                print(f"[val] Step {global_step} 4-step CFG=1 grid -> {gp}", flush=True)
+                if wandb_run is not None:
+                    import wandb
+                    wandb_run.log({"val/grid_4step_cfg1": wandb.Image(str(gp))}, step=global_step)
+                last_val_t = time.time()
 
-        now = time.time()
-        if args.val_every_minutes > 0 and (now - last_val_t) >= args.val_every_minutes * 60.0:
-            gp = run_validation(
-                model, text_encoder, tokenizer, eq_vae, eq_mean, eq_std, out_dir, global_step,
-                device, amp_dtype, val_prompts, t_steps=t_steps, resolution=args.target_res, seed=args.seed,
-            )
-            print(f"[val] Step {global_step} 4-step CFG=1 grid -> {gp}", flush=True)
-            if wandb_run is not None:
-                import wandb
-                wandb_run.log({"val/grid_4step_cfg1": wandb.Image(str(gp))}, step=global_step)
-            last_val_t = time.time()
-
-        if args.save_every_minutes > 0 and (now - last_save_t) >= args.save_every_minutes * 60.0:
-            _save_ckpt(f"step_{global_step:06d}")
-            last_save_t = time.time()
+            if args.save_every_minutes > 0 and (now - last_save_t) >= args.save_every_minutes * 60.0:
+                _save_ckpt(f"step_{global_step:06d}")
+                last_save_t = time.time()
+    finally:
+        real_stop_evt.set()
 
     _save_ckpt(f"final_step_{global_step:06d}")
     prompt_index.close()
