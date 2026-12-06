@@ -356,7 +356,7 @@ def main():
 
     eq_vae = AutoencoderKL.from_pretrained(args.hdm_repo, subfolder="vae", dtype=amp_dtype, token=hf_token).to(device)
     eq_vae.eval().requires_grad_(False)
-    eq_mean, eq_std = get_eq_sdxl_stats(eq_vae, device, torch.float32)
+    eq_mean, eq_std = get_eq_sdxl_stats(eq_vae, device, amp_dtype)
 
     init_local = args.init_ckpt_local
     if not args.resume and not init_local and args.init_ckpt_repo and args.init_ckpt_file:
