@@ -746,7 +746,9 @@ def main():
     init_local = args.init_ckpt_local
     if not args.resume and not init_local and args.init_ckpt_repo and args.init_ckpt_file:
         init_local = hf_hub_download(args.init_ckpt_repo, args.init_ckpt_file, token=hf_token)
-    use_grad_ckpt = args.grad_ckpt and not args.no_grad_ckpt
+    use_grad_ckpt = args.grad_ckpt and (not args.no_grad_ckpt) and (not args.compile)
+    if args.compile and args.grad_ckpt and not args.no_grad_ckpt:
+        print("[compile] Disabling manual grad_ckpt (using inductor activation_memory_budget instead).", flush=True)
     model, is_resumed_16ch = load_hdm_anima_vae(
         hdm_repo=args.hdm_repo,
         device=device,
@@ -769,7 +771,7 @@ def main():
     optimizer = _set_stage(model, stage, args, use_cuda=(device.type == "cuda"))
     base_group_lrs = [pg["lr"] for pg in optimizer.param_groups]
 
-    train_model = torch.compile(model, mode="default") if args.compile else model
+    train_model = torch.compile(model, mode="default", dynamic=True) if args.compile else model
 
     # 4. Build Danbooru2026 index & start zero-disk stream
     dan_idx = None
