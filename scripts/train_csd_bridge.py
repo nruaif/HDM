@@ -182,6 +182,8 @@ def wan_decoder_pixel_loss(
         gt_crop = gt_rgb_m11
 
     def _dec_chunk(zc_4d: torch.Tensor) -> torch.Tensor:
+        if hasattr(wan_vae, "clear_cache"):
+            wan_vae.clear_cache()
         z_5d = (zc_4d.float().unsqueeze(2) * wan_std + wan_mean).to(wan_vae.dtype)
         with torch.amp.autocast(zc_4d.device.type, dtype=amp_dtype, enabled=(zc_4d.device.type == "cuda")):
             vid = wan_vae.decode(z_5d, return_dict=False)[0]
@@ -431,7 +433,7 @@ def parse_args():
     p.add_argument("--grad_clip", type=float, default=1.0)
 
     # True Wan-Decoder Pixel Loss
-    p.add_argument("--pixel_loss_weight", type=float, default=1.0, help="Weight on Wan-decoded RGB pixel loss (0.0 disables)")
+    p.add_argument("--pixel_loss_weight", type=float, default=0.5, help="Weight on Wan-decoded RGB pixel loss (0.0 disables)")
     p.add_argument("--pixel_patch_lat", type=int, default=24, help="Latent crop size for Wan decode (24 -> 192x192 RGB; 0 = full image)")
     p.add_argument("--pixel_decode_chunk", type=int, default=4, help="Wan decoder chunk size for pixel loss")
     p.add_argument("--pixel_warmup_steps", type=int, default=200, help="Latent-only warmup steps before enabling Wan pixel loss")
@@ -547,8 +549,10 @@ def main():
 
     try:
         for u8_cpu in batch_iter:
-            if global_step < 200:
-                lr_cur = args.lr * float(global_step + 1) / 200.0
+            # Local-step warmup (200 steps) prevents fresh-AdamW shock when resuming!
+            local_step = max(0, global_step - int(args.start_step))
+            if local_step < 200:
+                lr_cur = args.lr * float(local_step + 1) / 200.0
             else:
                 prog = min(1.0, float(global_step - 200) / float(max(1, args.steps - 200)))
                 lr_cur = args.lr * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog)))
