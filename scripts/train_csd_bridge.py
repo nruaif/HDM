@@ -231,7 +231,14 @@ class AnimaBlockFidelityLoss:
         with torch.amp.autocast(self.device.type, dtype=self.dtype, enabled=(self.device.type == "cuda")):
             pred_feats = self._extract_blocks(zt_pred, t, enc_hidden, pad_mask)
 
-        return sum(F.mse_loss(pf.float(), gf) for pf, gf in zip(pred_feats, gt_feats)) / float(len(gt_feats))
+        # Scale-invariant cosine distance (`1 - cos_sim` in [0, 2]) because Cosmos residual
+        # streams have large unnormalized magnitudes (~50-100+).
+        losses = []
+        for pf, gf in zip(pred_feats, gt_feats):
+            pf_n = F.normalize(pf.float(), dim=-1, eps=1e-6)
+            gf_n = F.normalize(gf, dim=-1, eps=1e-6)
+            losses.append((1.0 - (pf_n * gf_n).sum(dim=-1)).mean())
+        return sum(losses) / float(len(losses))
 
 
 # ---------------------------------------------------------------------------
