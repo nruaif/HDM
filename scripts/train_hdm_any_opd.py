@@ -70,6 +70,7 @@ from xut.train_helpers import (
     VAL_NEG_PROMPT,
     MultiLayerTextEncoder,
     atomic_save_safetensors,
+    build_mup_optimizer,
     cast_state_dict_floating,
     cleanup_cached_tar,
     composite_rgb,
@@ -506,12 +507,14 @@ def run_validation(
 # ---------------------------------------------------------------------------
 def parse_args():
     p = argparse.ArgumentParser(description="Any-OPD (arXiv:2608.03316v1): Anima -> HDM-340M")
-    # Student HDM + LoRA (paper: rank=32, alpha=64, lr=1e-4, N_S=20, CFG=4.5)
+    # Student HDM (full fine-tuning by default; pass --use_lora for paper LoRA r=32)
     p.add_argument("--hdm_repo", type=str, default="KBlueLeaf/HDM-xut-340M-anime")
     p.add_argument("--init_ckpt_repo", type=str, default="KBlueLeaf/HDM-xut-340M-anime")
     p.add_argument("--init_ckpt_file", type=str, default="hdm-xut-340M-512px-note.safetensors")
     p.add_argument("--init_ckpt_local", type=str, default="")
-    p.add_argument("--resume_lora", type=str, default="", help="Optional LoRA checkpoint to resume")
+    p.add_argument("--resume", type=str, default="", help="Full XUDiT safetensors checkpoint to resume")
+    p.add_argument("--use_lora", action="store_true", help="Train LoRA adapters instead of full fine-tuning")
+    p.add_argument("--resume_lora", type=str, default="", help="Optional LoRA checkpoint to resume (when --use_lora)")
     p.add_argument("--start_stage", type=int, default=1, choices=[1, 2])
     p.add_argument("--start_step", type=int, default=0)
     p.add_argument("--lora_rank", type=int, default=32)
@@ -540,7 +543,7 @@ def parse_args():
     p.add_argument("--dinov2_repo", type=str, default="facebook/dinov2-base")
     p.add_argument("--batch_size", type=int, default=2, help="Microbatch size for Stage 2 replay (fits 48GB cleanly)")
     p.add_argument("--grad_accum", type=int, default=2, help="Grad accum for Stage 2 (eff bs = batch_size * grad_accum = 4)")
-    p.add_argument("--lr", type=float, default=1e-4, help="AdamW LR for both Stage 1 & Stage 2 (paper: 1e-4)")
+    p.add_argument("--lr", type=float, default=0.05, help="muP base LR for full finetune (e.g. 0.05), or AdamW LR (e.g. 1e-4) when --use_lora")
     p.add_argument("--weight_decay", type=float, default=0.01)
     p.add_argument("--grad_clip", type=float, default=1.0)
     p.add_argument("--target_res", type=int, default=512)
@@ -598,12 +601,13 @@ def main():
     eq_mean, eq_std = get_eq_sdxl_stats(eq_vae, device, amp_dtype)
 
     init_local = args.init_ckpt_local
-    if not init_local and args.init_ckpt_repo and args.init_ckpt_file:
+    if not args.resume and not init_local and args.init_ckpt_repo and args.init_ckpt_file:
         init_local = hf_hub_download(args.init_ckpt_repo, args.init_ckpt_file, token=hf_token)
     model = load_hdm_eqsdxl(
         hdm_repo=args.hdm_repo,
         device=device,
         grad_ckpt=False,  # Per-step replay checkpointing handles activations cleanly in Stage 2
+        resume_path=args.resume if not args.use_lora else "",
         init_ckpt_local=init_local,
         hf_token=hf_token,
         mmdit_layers=0,
@@ -611,10 +615,24 @@ def main():
         te_num_hidden_layers=int(qwen_raw.config.num_hidden_layers),
         tread_rate=0.0,
     )
-    lora_params = inject_student_lora(model, rank=args.lora_rank, alpha=args.lora_alpha)
-    if args.resume_lora and Path(args.resume_lora).is_file():
-        load_lora_state_dict(model, load_file(args.resume_lora, device="cpu"))
-        print(f"[lora] Resumed Student LoRA from {args.resume_lora}", flush=True)
+    if args.use_lora:
+        train_params = inject_student_lora(model, rank=args.lora_rank, alpha=args.lora_alpha)
+        if args.resume_lora and Path(args.resume_lora).is_file():
+            load_lora_state_dict(model, load_file(args.resume_lora, device="cpu"))
+            print(f"[lora] Resumed Student LoRA from {args.resume_lora}", flush=True)
+    else:
+        model.requires_grad_(True)
+        train_params = [p for p in model.parameters() if p.requires_grad]
+        print(f"[student] Full fine-tuning enabled ({sum(p.numel() for p in train_params)/1e6:.2f}M trainable params, muP lr={args.lr}).", flush=True)
+
+    def _make_optim() -> torch.optim.Optimizer:
+        if args.use_lora:
+            return torch.optim.AdamW(
+                train_params, lr=args.lr, betas=(0.9, 0.99), weight_decay=args.weight_decay, fused=(device.type == "cuda")
+            )
+        return build_mup_optimizer(
+            model, base_lr=args.lr, weight_decay=args.weight_decay, use_cuda=(device.type == "cuda")
+        )
 
     wandb_run = None
     if args.wandb_project:
@@ -634,18 +652,22 @@ def main():
     save_dtype = {"fp32": None, "bf16": torch.bfloat16, "fp16": torch.float16}[args.save_dtype]
 
     def _save_ckpt(stage_i: int, step_i: int, tag: str):
-        lora_sd = extract_lora_state_dict(model)
-        atomic_save_safetensors(lora_sd, out_dir / "lora_latest.safetensors")
-        merged_sd = export_merged_xudit_state_dict(model)
-        atomic_save_safetensors(cast_state_dict_floating(merged_sd, save_dtype), out_dir / "hdm_any_opd_latest.safetensors")
+        if args.use_lora:
+            lora_sd = extract_lora_state_dict(model)
+            atomic_save_safetensors(lora_sd, out_dir / "lora_latest.safetensors")
+            full_sd = export_merged_xudit_state_dict(model)
+            atomic_save_safetensors(cast_state_dict_floating(full_sd, save_dtype), out_dir / "hdm_any_opd_latest.safetensors")
+        else:
+            full_sd = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+            atomic_save_safetensors(full_sd, out_dir / "hdm_any_opd_latest.safetensors")
         tagged = out_dir / f"hdm_any_opd_{tag}.safetensors"
-        atomic_save_safetensors(cast_state_dict_floating(merged_sd, save_dtype), tagged)
+        atomic_save_safetensors(cast_state_dict_floating(full_sd, save_dtype), tagged)
         removed = prune_old_checkpoints(out_dir, args.keep_last_n, prefix="hdm_any_opd_")
         (out_dir / "train_state.json").write_text(
             json.dumps({"stage": stage_i, "step": step_i, "tag": tag, "time": time.time()}, indent=2),
             encoding="utf-8",
         )
-        print(f"[ckpt] Saved {tagged.name} + lora_latest.safetensors (pruned={len(removed)})", flush=True)
+        print(f"[ckpt] Saved {tagged.name} + hdm_any_opd_latest.safetensors (pruned={len(removed)})", flush=True)
 
     if args.val_step0:
         gp = run_validation(
@@ -664,7 +686,7 @@ def main():
         print(f"\n=== Stage 1: Offline Anchoring ({args.anchor_steps} steps, M={args.anchor_num_levels} levels, lr={args.lr}) ===", flush=True)
         model.set_grad_ckpt(True)
         anchor_sigmas = [float(i) / float(args.anchor_num_levels) for i in range(1, args.anchor_num_levels + 1)]
-        opt1 = torch.optim.AdamW(lora_params, lr=args.lr, betas=(0.9, 0.99), weight_decay=args.weight_decay, fused=(device.type == "cuda"))
+        opt1 = _make_optim()
 
         anchor_stream = AnimaGenAnchorStream(
             hf_repo=args.anchor_hf_repo,
@@ -713,7 +735,7 @@ def main():
                 acc += 1
 
                 if acc >= args.anchor_grad_accum:
-                    gn = torch.nn.utils.clip_grad_norm_(lora_params, args.grad_clip)
+                    gn = torch.nn.utils.clip_grad_norm_(train_params, args.grad_clip)
                     opt1.step()
                     opt1.zero_grad(set_to_none=True)
                     s1_step += 1
@@ -783,7 +805,7 @@ def main():
     )
     buckets = get_ar_buckets(args.target_res) if args.multi_ar else [(args.target_res, args.target_res)]
 
-    opt2 = torch.optim.AdamW(lora_params, lr=args.lr, betas=(0.9, 0.99), weight_decay=args.weight_decay, fused=(device.type == "cuda"))
+    opt2 = _make_optim()
 
     if device.type == "cuda":
         print(f"[vram] Stage 2 static resident VRAM (HDM+LoRA + EQ-VAE + DINOv2 + Anima): {torch.cuda.memory_allocated(device)/(1024**3):.2f} GB", flush=True)
@@ -873,7 +895,7 @@ def main():
             step_losses.append(float(loss_opd.detach().item()))
             step_cos.append(float(cos_sim.detach().mean().item()))
 
-        gn = torch.nn.utils.clip_grad_norm_(lora_params, args.grad_clip)
+        gn = torch.nn.utils.clip_grad_norm_(train_params, args.grad_clip)
         opt2.step()
         opt2.zero_grad(set_to_none=True)
         s2_step += 1
