@@ -363,13 +363,18 @@ def _student_cfg_velocity(
     log_ar: torch.Tensor,
     cfg_scale: float,
     amp_dtype: torch.dtype,
+    detach_uncond: bool = False,
 ) -> torch.Tensor:
     b = z.shape[0]
     t = torch.full((b,), float(sigma), device=z.device, dtype=amp_dtype)
     with torch.amp.autocast(z.device.type, dtype=amp_dtype, enabled=(z.device.type == "cuda")):
         cond = model(z.to(amp_dtype), t, ctx=pos_emb, pos_map=pos_map, addon_info=log_ar, tread_rate=0.0).float()
         if cfg_scale != 1.0:
-            uncond = model(z.to(amp_dtype), t, ctx=neg_emb, pos_map=pos_map, addon_info=log_ar, tread_rate=0.0).float()
+            if detach_uncond:
+                with torch.no_grad():
+                    uncond = model(z.detach().to(amp_dtype), t, ctx=neg_emb, pos_map=pos_map, addon_info=log_ar, tread_rate=0.0).float()
+            else:
+                uncond = model(z.to(amp_dtype), t, ctx=neg_emb, pos_map=pos_map, addon_info=log_ar, tread_rate=0.0).float()
             return uncond + cfg_scale * (cond - uncond)
         return cond
 
@@ -425,7 +430,9 @@ def student_replay_from_zj(
         dsigma = float(student_sigmas[i + 1] - student_sigmas[i])
 
         def _step_fn(z_in: torch.Tensor, _s=sig_i, _ds=dsigma) -> torch.Tensor:
-            v = _student_cfg_velocity(model, z_in, _s, pos_emb, neg_emb, pos_map, log_ar, cfg_scale, amp_dtype)
+            v = _student_cfg_velocity(
+                model, z_in, _s, pos_emb, neg_emb, pos_map, log_ar, cfg_scale, amp_dtype, detach_uncond=True
+            )
             return z_in + _ds * v
 
         z = checkpoint(_step_fn, z, use_reentrant=False)
@@ -537,15 +544,17 @@ def parse_args():
     p.add_argument("--teacher_variant", type=str, default="aesthetic", choices=["aesthetic", "turbo"])
     p.add_argument("--teacher_steps", type=int, default=20, help="N_T (paper: 20 for sharp targets, 8 for turbo)")
     p.add_argument("--teacher_cfg", type=float, default=5.0, help="Teacher CFG (5.0 for aesthetic, 1.0 for turbo)")
-    p.add_argument("--r_min", type=int, default=15, help="Min teacher refinement steps r (paper High: 15 on N_T=20)")
-    p.add_argument("--r_max", type=int, default=20, help="Max teacher refinement steps r (paper High: 20 on N_T=20)")
+    p.add_argument("--r_min", type=int, default=12, help="Min teacher refinement steps r on N_T=20")
+    p.add_argument("--r_max", type=int, default=18, help="Max teacher refinement steps r on N_T=20")
+    p.add_argument("--max_replay_steps", type=int, default=8, help="Cap differentiable replay depth (DRaFT-K) to prevent BPTT Jacobian explosion")
     p.add_argument("--no_teacher_fp8", action="store_true")
     p.add_argument("--dinov2_repo", type=str, default="facebook/dinov2-base")
     p.add_argument("--batch_size", type=int, default=2, help="Microbatch size for Stage 2 replay (fits 48GB cleanly)")
     p.add_argument("--grad_accum", type=int, default=2, help="Grad accum for Stage 2 (eff bs = batch_size * grad_accum = 4)")
-    p.add_argument("--lr", type=float, default=0.05, help="muP base LR for full finetune (e.g. 0.05), or AdamW LR (e.g. 1e-4) when --use_lora")
+    p.add_argument("--lr", type=float, default=0.05, help="Stage 1 Anchoring muP base LR (or AdamW LR when --use_lora)")
+    p.add_argument("--opd_lr", type=float, default=0.005, help="Stage 2 Any-OPD BPTT muP base LR (10x gentler than Stage 1 for multi-step BPTT; use 1e-4 with --use_lora)")
     p.add_argument("--weight_decay", type=float, default=0.01)
-    p.add_argument("--grad_clip", type=float, default=1.0)
+    p.add_argument("--grad_clip", type=float, default=0.5)
     p.add_argument("--target_res", type=int, default=512)
     p.add_argument("--multi_ar", action="store_true", help="Sample Danbooru AR buckets in Stage 2")
 
@@ -625,13 +634,13 @@ def main():
         train_params = [p for p in model.parameters() if p.requires_grad]
         print(f"[student] Full fine-tuning enabled ({sum(p.numel() for p in train_params)/1e6:.2f}M trainable params, muP lr={args.lr}).", flush=True)
 
-    def _make_optim() -> torch.optim.Optimizer:
+    def _make_optim(lr_val: float) -> torch.optim.Optimizer:
         if args.use_lora:
             return torch.optim.AdamW(
-                train_params, lr=args.lr, betas=(0.9, 0.99), weight_decay=args.weight_decay, fused=(device.type == "cuda")
+                train_params, lr=lr_val, betas=(0.9, 0.99), weight_decay=args.weight_decay, fused=(device.type == "cuda")
             )
         return build_mup_optimizer(
-            model, base_lr=args.lr, weight_decay=args.weight_decay, use_cuda=(device.type == "cuda")
+            model, base_lr=lr_val, weight_decay=args.weight_decay, use_cuda=(device.type == "cuda")
         )
 
     wandb_run = None
@@ -686,7 +695,7 @@ def main():
         print(f"\n=== Stage 1: Offline Anchoring ({args.anchor_steps} steps, M={args.anchor_num_levels} levels, lr={args.lr}) ===", flush=True)
         model.set_grad_ckpt(True)
         anchor_sigmas = [float(i) / float(args.anchor_num_levels) for i in range(1, args.anchor_num_levels + 1)]
-        opt1 = _make_optim()
+        opt1 = _make_optim(args.lr)
 
         anchor_stream = AnimaGenAnchorStream(
             hf_repo=args.anchor_hf_repo,
@@ -805,7 +814,7 @@ def main():
     )
     buckets = get_ar_buckets(args.target_res) if args.multi_ar else [(args.target_res, args.target_res)]
 
-    opt2 = _make_optim()
+    opt2 = _make_optim(args.opd_lr)
 
     if device.type == "cuda":
         print(f"[vram] Stage 2 static resident VRAM (HDM+LoRA + EQ-VAE + DINOv2 + Anima): {torch.cuda.memory_allocated(device)/(1024**3):.2f} GB", flush=True)
@@ -841,6 +850,8 @@ def main():
             k_idx = max(0, min(args.teacher_steps - 1, args.teacher_steps - r_val))
             sigma_k_t = float(teacher_sigmas[k_idx])
             j_idx = match_student_step_by_noise(student_sigmas, sigma_k_t)
+            if args.max_replay_steps > 0:
+                j_idx = max(j_idx, args.student_steps - int(args.max_replay_steps))
             step_sig_t.append(sigma_k_t)
             step_replay_len.append(args.student_steps - j_idx)
 
@@ -896,7 +907,11 @@ def main():
             step_cos.append(float(cos_sim.detach().mean().item()))
 
         gn = torch.nn.utils.clip_grad_norm_(train_params, args.grad_clip)
-        opt2.step()
+        gn_v = float(gn.item()) if torch.is_tensor(gn) else float(gn)
+        if math.isfinite(gn_v):
+            opt2.step()
+        else:
+            print(f"[Any-OPD] WARNING: non-finite grad_norm={gn_v}, skipping optimizer step.", flush=True)
         opt2.zero_grad(set_to_none=True)
         s2_step += 1
         wb_step = step_offset + s2_step
@@ -905,7 +920,6 @@ def main():
         mc = float(np.mean(step_cos))
         ms = float(np.mean(step_sig_t))
         mr = float(np.mean(step_replay_len))
-        gn_v = float(gn.item()) if torch.is_tensor(gn) else float(gn)
         dt = time.time() - t_log
         t_log = time.time()
         peak_gb = (torch.cuda.max_memory_allocated(device) / (1024**3)) if device.type == "cuda" else 0.0
