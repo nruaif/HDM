@@ -1864,6 +1864,7 @@ def parse_args():
     p.add_argument("--cautious_wd", action="store_true", default=True)
     p.add_argument("--no_cautious_wd", dest="cautious_wd", action="store_false")
     p.add_argument("--cond_drop_prob", type=float, default=0.10, help="Caption dropout probability for CFG")
+    p.add_argument("--cfm_weight", type=float, default=0.0, help="Contrastive Flow Matching (Delta-FM, arXiv:2506.05350) lambda weight (e.g. 0.05; 0 = off)")
     p.add_argument("--tag_dropout", type=float, default=0.1)
     p.add_argument("--max_ctx_len", type=int, default=128)
     p.add_argument("--grad_ckpt", type=str, default="false", choices=["auto", "true", "half", "false"])
@@ -2374,9 +2375,14 @@ def main():
             if use_deep_sup:
                 fm_loss, l1_det, ln_det = compute_loop_deep_supervision_loss(pred, target, mode=args.loop_loss_mode)
             else:
-                fm_loss = F.mse_loss(pred.float(), target)
-                l1_det = fm_loss.detach()
-                ln_det = fm_loss.detach()
+                pos_mse = F.mse_loss(pred.float(), target)
+                if args.cfm_weight > 0.0 and b > 1:
+                    neg_target = target.roll(shifts=1, dims=0)
+                    fm_loss = pos_mse - float(args.cfm_weight) * F.mse_loss(pred.float(), neg_target)
+                else:
+                    fm_loss = pos_mse
+                l1_det = pos_mse.detach()
+                ln_det = pos_mse.detach()
 
             scale_loss = 1.0 / float(args.grad_accum)
             scaler.scale(fm_loss * scale_loss).backward()
