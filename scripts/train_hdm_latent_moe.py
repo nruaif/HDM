@@ -321,8 +321,7 @@ def run_validation(raw_model: LatentMoEHDM, ema_sd, te, tokenizer, val_prompts, 
     print(f"[val] Step {step}: generating {len(val_prompts)} images ({args.val_steps} Euler steps, CFG={args.val_cfg})...", flush=True)
     t0 = time.time()
     n = len(val_prompts)
-    pos_emb = encode_hdm_text(tokenizer, te, val_prompts, device, amp_dtype, args.max_txt_len, ctx_dim)
-    neg_emb = encode_hdm_text(tokenizer, te, [VAL_NEG_PROMPT] * n, device, amp_dtype, args.max_txt_len, ctx_dim)
+    ctx_both = encode_hdm_text(tokenizer, te, val_prompts + [VAL_NEG_PROMPT] * n, device, amp_dtype, args.max_txt_len, ctx_dim)
     lh = lw = args.crop_lat_size
     pos_map = make_axial_pos(lh, lw, dtype=amp_dtype, device=device).unsqueeze(0).expand(n, -1, -1)
     log_ar = torch.zeros((n, 1), device=device, dtype=torch.float32)
@@ -337,7 +336,7 @@ def run_validation(raw_model: LatentMoEHDM, ema_sd, te, tokenizer, val_prompts, 
             v_both = raw_model(
                 z.to(amp_dtype).repeat(2, 1, 1, 1),
                 t_vec,
-                ctx=torch.cat([pos_emb, neg_emb], dim=0),
+                ctx=ctx_both,
                 pos_map=pos_map.repeat(2, 1, 1),
                 addon_info=log_ar.repeat(2, 1),
             ).float()
@@ -564,16 +563,16 @@ def main():
             dist.broadcast(flags, src=0)
             do_val, do_save = int(flags[0].item()), int(flags[1].item())
 
-        if do_val:
-            if rank == 0:
-                run_validation(raw_model, ema_sd, te, tokenizer, val_prompts, args, out_dir, step, device, amp_dtype, ctx_dim, hf_token, wandb_run)
-                last_val_t = time.time()
-            if is_ddp:
-                dist.barrier()
         if do_save:
             if rank == 0:
                 save_checkpoint(raw_model, ema_sd, out_dir, step, save_dtype, args.keep_last_n)
                 last_save_t = time.time()
+            if is_ddp:
+                dist.barrier()
+        if do_val:
+            if rank == 0:
+                run_validation(raw_model, ema_sd, te, tokenizer, val_prompts, args, out_dir, step, device, amp_dtype, ctx_dim, hf_token, wandb_run)
+                last_val_t = time.time()
             if is_ddp:
                 dist.barrier()
 
