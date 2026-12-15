@@ -35,6 +35,9 @@ class LatentMoEConfig:
     patch_size: int = 1
     text_in_dim: int = 3072
     addon_info_dim: int = 1
+    tread_rate: float = 0.0
+    tread_start: int = 2
+    tread_end: int = 22
 
     @property
     def head_dim(self) -> int:
@@ -351,6 +354,7 @@ class LatentMoEHDM(nn.Module):
         ctx: torch.Tensor,
         pos_map: torch.Tensor | None = None,
         addon_info: torch.Tensor | None = None,
+        tread_rate: float | None = None,
     ) -> torch.Tensor:
         b = x.size(0)
         vis_tok, gh, gw = self._patchify(x)
@@ -361,14 +365,47 @@ class LatentMoEHDM(nn.Module):
 
         txt_tok = self.text_proj(ctx.to(dtype=vis_tok.dtype))
         t_txt = txt_tok.size(1)
+        n_vis = vis_tok.size(1)
         h = torch.cat([txt_tok, vis_tok], dim=1)
         global_mod = self.adaln_single(t, addon_info=addon_info)
 
-        for blk in self.blocks:
+        rate = self.cfg.tread_rate if tread_rate is None else float(tread_rate)
+        do_tread = (
+            self.training
+            and rate > 0.0
+            and 0 < self.cfg.tread_start < self.cfg.tread_end < len(self.blocks)
+        )
+        dropped_vis = None
+        keep_idx = None
+        drop_idx = None
+        cur_pos = pos_map
+
+        for i, blk in enumerate(self.blocks):
+            if do_tread and i == self.cfg.tread_start:
+                k_keep = max(1, n_vis - int(n_vis * rate))
+                perm = torch.rand(b, n_vis, device=h.device).argsort(dim=1)
+                keep_idx = perm[:, :k_keep]
+                drop_idx = perm[:, k_keep:]
+                h_txt, h_vis = h[:, :t_txt, :], h[:, t_txt:, :]
+                d = h.size(-1)
+                h_vis_keep = torch.gather(h_vis, 1, keep_idx.unsqueeze(-1).expand(-1, -1, d))
+                dropped_vis = torch.gather(h_vis, 1, drop_idx.unsqueeze(-1).expand(-1, -1, d))
+                cur_pos = torch.gather(pos_map, 1, keep_idx.unsqueeze(-1).expand(-1, -1, pos_map.size(-1)))
+                h = torch.cat([h_txt, h_vis_keep], dim=1)
+
             if self.grad_ckpt and self.training:
-                h = checkpoint(blk, h, global_mod, pos_map, t_txt, t, use_reentrant=False)
+                h = checkpoint(blk, h, global_mod, cur_pos, t_txt, t, use_reentrant=False)
             else:
-                h = blk(h, global_mod, pos_map, t_txt, t_scalar=t)
+                h = blk(h, global_mod, cur_pos, t_txt, t_scalar=t)
+
+            if do_tread and i == self.cfg.tread_end - 1:
+                h_txt_out, h_vis_out = h[:, :t_txt, :], h[:, t_txt:, :]
+                d = h.size(-1)
+                vis_full = torch.empty((b, n_vis, d), device=h.device, dtype=h.dtype)
+                vis_full.scatter_(1, keep_idx.unsqueeze(-1).expand(-1, -1, d), h_vis_out)
+                vis_full.scatter_(1, drop_idx.unsqueeze(-1).expand(-1, -1, d), dropped_vis.to(h.dtype))
+                h = torch.cat([h_txt_out, vis_full], dim=1)
+                cur_pos = pos_map
 
         vis_out = h[:, t_txt:, :]
         return self._unpatchify(vis_out, gh, gw)

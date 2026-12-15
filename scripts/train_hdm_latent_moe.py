@@ -79,6 +79,9 @@ def parse_args():
     p.add_argument("--min_lr_ratio", type=float, default=0.1)
     p.add_argument("--max_grad_norm", type=float, default=1.0)
     p.add_argument("--bias_gamma", type=float, default=1e-3, help="Aux-loss-free expert_bias update rate")
+    p.add_argument("--tread_rate", type=float, default=0.0, help="TREAD visual token drop rate across middle blocks (e.g. 0.5)")
+    p.add_argument("--tread_start", type=int, default=2)
+    p.add_argument("--tread_end", type=int, default=22)
     p.add_argument("--cfg_drop_prob", type=float, default=0.1)
     p.add_argument("--tag_dropout", type=float, default=0.1)
     p.add_argument("--ema_decay", type=float, default=0.9999)
@@ -432,7 +435,14 @@ def main():
     ctx_dim = int(qwen.config.hidden_size) * len(te_layers)
 
     # 2. Build LatentMoE-HDM (3B-A300M)
-    cfg = LatentMoEConfig(text_in_dim=ctx_dim, vae_channels=128, patch_size=1)
+    cfg = LatentMoEConfig(
+        text_in_dim=ctx_dim,
+        vae_channels=128,
+        patch_size=1,
+        tread_rate=args.tread_rate,
+        tread_start=args.tread_start,
+        tread_end=args.tread_end,
+    )
     raw_model = LatentMoEHDM(cfg).to(device)
     raw_model.set_grad_ckpt(args.grad_ckpt)
 
