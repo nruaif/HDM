@@ -1,0 +1,402 @@
+"""
+LatentMoE DiT-3B-A300M (arXiv:2601.18089) adapted for HDM:
+  - 24 LatentMoE DiT blocks (zero dense-only FFN blocks)
+  - Full-width router & always-active shared expert in d=1024; routed experts in latent dim ell=512
+  - AdaLN-Single (global modulation MLP + per-block scale_shift_table + log_ar conditioning)
+  - Joint Bidirectional MHA with QK-RMSNorm + HDM 2D Axial RoPE (Shifted Square Crop ready)
+  - FLUX.2 128ch p=1 latents + 3-scale Qwen3-0.6B text embeddings (3072 -> 1024)
+  - Auxiliary-loss-free FP32 load-balancing bias + timestep-bucket telemetry
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
+
+from .axial_rope import AxialRoPE, make_axial_pos
+
+
+@dataclass
+class LatentMoEConfig:
+    num_layers: int = 24
+    hidden_dim: int = 1024
+    latent_dim: int = 512
+    num_heads: int = 16
+    num_routed_experts: int = 128
+    top_k: int = 6
+    routed_ffn_dim: int = 576
+    shared_ffn_dim: int = 512
+    vae_channels: int = 128
+    patch_size: int = 1
+    text_in_dim: int = 3072
+    addon_info_dim: int = 1
+
+    @property
+    def head_dim(self) -> int:
+        return self.hidden_dim // self.num_heads
+
+    @property
+    def patch_in_dim(self) -> int:
+        return self.vae_channels * self.patch_size * self.patch_size
+
+
+class _SinusoidalTimestep(nn.Module):
+    def __init__(self, hidden_dim: int, freq_dim: int = 256):
+        super().__init__()
+        self.freq_dim = freq_dim
+        self.mlp = nn.Sequential(
+            nn.Linear(freq_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+        )
+
+    def forward(self, t: torch.Tensor) -> torch.Tensor:
+        t_flat = t.reshape(-1).float() * 1000.0
+        half = self.freq_dim // 2
+        freqs = torch.exp(
+            -math.log(10000.0) * torch.arange(half, device=t.device, dtype=torch.float32) / half
+        )
+        args = t_flat[:, None] * freqs[None, :]
+        emb = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
+        return self.mlp(emb)
+
+
+class AdaLNSingle(nn.Module):
+    """Global shared AdaLN-Single modulation MLP (6 * d) + optional log_ar conditioning."""
+
+    def __init__(self, hidden_dim: int, addon_info_dim: int = 1):
+        super().__init__()
+        self.time_embed = _SinusoidalTimestep(hidden_dim, freq_dim=256)
+        self.addon_proj = (
+            nn.Sequential(nn.Linear(addon_info_dim, hidden_dim), nn.SiLU(), nn.Linear(hidden_dim, hidden_dim))
+            if addon_info_dim > 0
+            else None
+        )
+        if self.addon_proj is not None:
+            nn.init.zeros_(self.addon_proj[-1].weight)
+            nn.init.zeros_(self.addon_proj[-1].bias)
+
+        self.global_mod = nn.Linear(hidden_dim, 6 * hidden_dim)
+        nn.init.zeros_(self.global_mod.weight)
+        nn.init.zeros_(self.global_mod.bias)
+
+    def forward(self, t: torch.Tensor, addon_info: torch.Tensor | None = None) -> torch.Tensor:
+        # Output in FP32: [B, 6, d]
+        t_emb = self.time_embed(t.float())
+        if self.addon_proj is not None and addon_info is not None:
+            if addon_info.ndim == 1:
+                addon_info = addon_info[:, None]
+            t_emb = t_emb + self.addon_proj(addon_info.float())
+        mod = self.global_mod(F.silu(t_emb))
+        return mod.view(t_emb.size(0), 6, -1)
+
+
+class JointAttention(nn.Module):
+    """Single-stream bidirectional MHA over [text, visual] with per-head QK-RMSNorm & 2D Axial RoPE."""
+
+    def __init__(self, hidden_dim: int, num_heads: int):
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        self.num_heads = num_heads
+        self.head_dim = hidden_dim // num_heads
+
+        self.qkv = nn.Linear(hidden_dim, 3 * hidden_dim, bias=False)
+        self.q_norm = nn.RMSNorm(self.head_dim, eps=1e-6)
+        self.k_norm = nn.RMSNorm(self.head_dim, eps=1e-6)
+        self.rope = AxialRoPE(self.head_dim, num_heads, pos_dim=2)
+        self.proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
+
+    def forward(self, h: torch.Tensor, pos_map: torch.Tensor, t_txt: int) -> torch.Tensor:
+        b, seq_len, d = h.shape
+        q, k, v = self.qkv(h).view(b, seq_len, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        q = self.q_norm(q)
+        k = self.k_norm(k)
+
+        # Apply 2D Axial RoPE to visual slice [t_txt:] only
+        if t_txt > 0:
+            q_txt, q_vis = q[:, :, :t_txt, :], q[:, :, t_txt:, :]
+            k_txt, k_vis = k[:, :, :t_txt, :], k[:, :, t_txt:, :]
+            q_vis = self.rope(q_vis, pos_map)
+            k_vis = self.rope(k_vis, pos_map)
+            q = torch.cat([q_txt, q_vis], dim=2)
+            k = torch.cat([k_txt, k_vis], dim=2)
+        else:
+            q = self.rope(q, pos_map)
+            k = self.rope(k, pos_map)
+
+        attn = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+        return self.proj(attn.transpose(1, 2).reshape(b, seq_len, d))
+
+
+class LatentMoEFFN(nn.Module):
+    """
+    LatentMoE FFN (arXiv:2601.18089):
+      - Full-width (d=1024) shared SwiGLU expert
+      - Full-width (d=1024) FP32 router with aux-loss-free expert_bias
+      - Latent projection W_down (1024 -> 512) -> K=6 of N=128 routed SwiGLU experts (ell=512, m=576) -> W_up (512 -> 1024)
+    """
+
+    def __init__(self, cfg: LatentMoEConfig):
+        super().__init__()
+        d = cfg.hidden_dim
+        ell = cfg.latent_dim
+        n_exp = cfg.num_routed_experts
+        m = cfg.routed_ffn_dim
+        ms = cfg.shared_ffn_dim
+        self.hidden_dim = d
+        self.latent_dim = ell
+        self.num_routed_experts = n_exp
+        self.top_k = cfg.top_k
+
+        # Shared expert in full dim d
+        self.shared_gate_up = nn.Linear(d, 2 * ms, bias=False)
+        self.shared_down = nn.Linear(ms, d, bias=False)
+
+        # FP32 router in full dim d
+        self.router_weight = nn.Parameter(torch.randn(n_exp, d, dtype=torch.float32) * 0.02)
+        self.register_buffer("expert_bias", torch.zeros(n_exp, dtype=torch.float32))
+        self.register_buffer("step_counts", torch.zeros(n_exp, dtype=torch.long), persistent=False)
+        self.register_buffer("bucket_counts", torch.zeros(3, n_exp, dtype=torch.long), persistent=False)
+
+        # Latent projections for routed path
+        self.w_down = nn.Linear(d, ell, bias=False)
+        self.w_up = nn.Linear(ell, d, bias=False)
+
+        # Packed 3D routed expert weights in latent space (ell=512, m=576)
+        self.w_gate_up = nn.Parameter(torch.randn(n_exp, 2 * m, ell) * 0.02)
+        self.w_down_exp = nn.Parameter(torch.randn(n_exp, ell, m) * 0.02)
+
+    def _compute_shared(self, h: torch.Tensor) -> torch.Tensor:
+        g, u = self.shared_gate_up(h).chunk(2, dim=-1)
+        return self.shared_down(F.silu(g) * u)
+
+    def route(self, h: torch.Tensor, t_scalar: torch.Tensor | None = None):
+        logits = F.linear(h.float(), self.router_weight.float())  # [B, T, N]
+        scores = torch.sigmoid(logits)
+        sel_scores = scores + self.expert_bias[None, None, :]
+        topk_idx = torch.topk(sel_scores, k=self.top_k, dim=-1).indices  # [B, T, K]
+        weights = scores.gather(-1, topk_idx)
+        weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-6)
+
+        if self.training:
+            with torch.no_grad():
+                flat_idx = topk_idx.reshape(-1)
+                c = torch.bincount(flat_idx, minlength=self.num_routed_experts)
+                self.step_counts.add_(c)
+                if t_scalar is not None:
+                    b_sz = h.size(0)
+                    t_b = t_scalar.reshape(b_sz).float()
+                    idx_b = topk_idx.reshape(b_sz, -1)
+                    high_m = t_b >= 0.67
+                    mid_m = (t_b >= 0.33) & (t_b < 0.67)
+                    low_m = t_b < 0.33
+                    if high_m.any():
+                        self.bucket_counts[0].add_(torch.bincount(idx_b[high_m].reshape(-1), minlength=self.num_routed_experts))
+                    if mid_m.any():
+                        self.bucket_counts[1].add_(torch.bincount(idx_b[mid_m].reshape(-1), minlength=self.num_routed_experts))
+                    if low_m.any():
+                        self.bucket_counts[2].add_(torch.bincount(idx_b[low_m].reshape(-1), minlength=self.num_routed_experts))
+        return topk_idx, weights.to(h.dtype), logits
+
+    def forward(self, h: torch.Tensor, t_scalar: torch.Tensor | None = None) -> torch.Tensor:
+        b, seq_len, _ = h.shape
+        y_shared = self._compute_shared(h)
+
+        topk_idx, weights, _ = self.route(h, t_scalar=t_scalar)  # [B, T, K]
+        z = self.w_down(h).reshape(b * seq_len, self.latent_dim)  # [M, ell]
+
+        # Token-sorted expert dispatch
+        flat_exp = topk_idx.reshape(-1)  # [M * K]
+        flat_tok = torch.arange(b * seq_len, device=h.device).unsqueeze(1).expand(-1, self.top_k).reshape(-1)
+        flat_w = weights.reshape(-1, 1)  # [M * K, 1]
+
+        order = torch.argsort(flat_exp, stable=False)
+        sorted_exp = flat_exp[order]
+        sorted_tok = flat_tok[order]
+        sorted_w = flat_w[order]
+
+        counts = torch.bincount(sorted_exp, minlength=self.num_routed_experts)
+        nz_experts = torch.nonzero(counts, as_tuple=False).squeeze(-1).tolist()
+        counts_list = counts.tolist()
+
+        z_sorted = z[sorted_tok]
+        out_sorted = torch.empty_like(z_sorted)
+
+        cur = 0
+        for e in nz_experts:
+            cnt = counts_list[e]
+            # Find slice start using cumulative sum up to e? Wait: nz_experts skips 0s, so use offsets!
+            break
+
+        # Compute exact prefix offsets cleanly
+        offsets = counts.cumsum(0).tolist()
+        for e in nz_experts:
+            end = offsets[e]
+            start = end - counts_list[e]
+            z_e = z_sorted[start:end]
+            gu = F.linear(z_e, self.w_gate_up[e].to(z_e.dtype))
+            g_e, u_e = gu.chunk(2, dim=-1)
+            h_e = F.silu(g_e) * u_e
+            out_sorted[start:end] = F.linear(h_e, self.w_down_exp[e].to(z_e.dtype))
+
+        weighted = out_sorted * sorted_w.to(out_sorted.dtype)
+        z_out = torch.zeros_like(z)
+        z_out.index_add_(0, sorted_tok, weighted)
+
+        y_routed = self.w_up(z_out.view(b, seq_len, self.latent_dim))
+        return y_shared + y_routed
+
+
+class LatentMoEDiTBlock(nn.Module):
+    def __init__(self, cfg: LatentMoEConfig):
+        super().__init__()
+        d = cfg.hidden_dim
+        self.scale_shift_table = nn.Parameter(torch.randn(1, 6, d) / (d ** 0.5))
+        with torch.no_grad():
+            self.scale_shift_table[:, 2, :].zero_()  # gate_msa
+            self.scale_shift_table[:, 5, :].zero_()  # gate_mlp
+
+        self.attn = JointAttention(d, cfg.num_heads)
+        self.moe = LatentMoEFFN(cfg)
+
+    def forward(
+        self,
+        h: torch.Tensor,
+        global_mod: torch.Tensor,
+        pos_map: torch.Tensor,
+        t_txt: int,
+        t_scalar: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        # Modulations in FP32 for stability
+        mod = global_mod.float() + self.scale_shift_table.float()
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = mod.unbind(dim=1)
+
+        h_norm1 = F.rms_norm(h.float(), (h.size(-1),), eps=1e-6)
+        h_attn_in = (h_norm1 * (1.0 + scale_msa[:, None, :]) + shift_msa[:, None, :]).to(h.dtype)
+        attn_out = self.attn(h_attn_in, pos_map=pos_map, t_txt=t_txt)
+        h = (h.float() + gate_msa[:, None, :] * attn_out.float()).to(h.dtype)
+
+        h_norm2 = F.rms_norm(h.float(), (h.size(-1),), eps=1e-6)
+        h_mlp_in = (h_norm2 * (1.0 + scale_mlp[:, None, :]) + shift_mlp[:, None, :]).to(h.dtype)
+        mlp_out = self.moe(h_mlp_in, t_scalar=t_scalar)
+        h = (h.float() + gate_mlp[:, None, :] * mlp_out.float()).to(h.dtype)
+        return h
+
+
+class LatentMoEHDM(nn.Module):
+    """
+    HDM-adapted LatentMoE DiT-3B-A300M:
+      - FLUX.2 128ch p=1 latents (or configurable)
+      - Multi-scale Qwen3-0.6B text embeddings (`text_in_dim=3072`)
+      - Shifted Square Crop (`pos_map` + `log_ar` via `addon_info`)
+      - 24 LatentMoE blocks with AdaLN-Single & aux-loss-free balancing
+    """
+
+    def __init__(self, cfg: LatentMoEConfig):
+        super().__init__()
+        self.cfg = cfg
+        d = cfg.hidden_dim
+
+        self.in_proj = nn.Linear(cfg.patch_in_dim, d)
+        self.text_proj = nn.Linear(cfg.text_in_dim, d)
+        self.adaln_single = AdaLNSingle(d, addon_info_dim=cfg.addon_info_dim)
+        self.blocks = nn.ModuleList([LatentMoEDiTBlock(cfg) for _ in range(cfg.num_layers)])
+        self.out_proj = nn.Linear(d, cfg.patch_in_dim)
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+        self.grad_ckpt = False
+
+    def set_grad_ckpt(self, enabled: bool):
+        self.grad_ckpt = bool(enabled)
+
+    def count_params(self) -> tuple[int, int]:
+        total = sum(p.numel() for p in self.parameters())
+        routed_total = sum(
+            blk.moe.w_gate_up.numel() + blk.moe.w_down_exp.numel() for blk in self.blocks
+        )
+        routed_active = int(routed_total * (self.cfg.top_k / self.cfg.num_routed_experts))
+        active = (total - routed_total) + routed_active
+        return total, active
+
+    def _patchify(self, x: torch.Tensor) -> tuple[torch.Tensor, int, int]:
+        b, c, h, w = x.shape
+        p = self.cfg.patch_size
+        gh, gw = h // p, w // p
+        if p == 1:
+            tokens = x.flatten(2).transpose(1, 2).contiguous()
+        else:
+            tokens = x.view(b, c, gh, p, gw, p).permute(0, 2, 4, 1, 3, 5).reshape(b, gh * gw, c * p * p)
+        return self.in_proj(tokens), gh, gw
+
+    def _unpatchify(self, tokens: torch.Tensor, gh: int, gw: int) -> torch.Tensor:
+        b = tokens.size(0)
+        p = self.cfg.patch_size
+        c = self.cfg.vae_channels
+        out = self.out_proj(F.rms_norm(tokens.float(), (tokens.size(-1),), eps=1e-6).to(tokens.dtype))
+        if p == 1:
+            return out.transpose(1, 2).reshape(b, c, gh, gw)
+        return out.view(b, gh, gw, c, p, p).permute(0, 3, 1, 4, 2, 5).reshape(b, c, gh * p, gw * p)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        t: torch.Tensor,
+        ctx: torch.Tensor,
+        pos_map: torch.Tensor | None = None,
+        addon_info: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        b = x.size(0)
+        vis_tok, gh, gw = self._patchify(x)
+        if pos_map is None:
+            pos_map = make_axial_pos(gh, gw, dtype=vis_tok.dtype, device=x.device).unsqueeze(0).expand(b, -1, -1)
+        else:
+            pos_map = pos_map.to(device=x.device, dtype=vis_tok.dtype)
+
+        txt_tok = self.text_proj(ctx.to(dtype=vis_tok.dtype))
+        t_txt = txt_tok.size(1)
+        h = torch.cat([txt_tok, vis_tok], dim=1)
+        global_mod = self.adaln_single(t, addon_info=addon_info)
+
+        for blk in self.blocks:
+            if self.grad_ckpt and self.training:
+                h = checkpoint(blk, h, global_mod, pos_map, t_txt, t, use_reentrant=False)
+            else:
+                h = blk(h, global_mod, pos_map, t_txt, t_scalar=t)
+
+        vis_out = h[:, t_txt:, :]
+        return self._unpatchify(vis_out, gh, gw)
+
+    @torch.no_grad()
+    def update_expert_biases(self, gamma: float = 1e-3, distributed: bool = False) -> dict[str, float]:
+        if gamma <= 0.0:
+            for blk in self.blocks:
+                blk.moe.step_counts.zero_()
+                blk.moe.bucket_counts.zero_()
+            return {}
+
+        max_to_mean = []
+        dead_total = 0
+        for blk in self.blocks:
+            c = blk.moe.step_counts
+            if distributed and torch.distributed.is_initialized():
+                torch.distributed.all_reduce(c, op=torch.distributed.ReduceOp.SUM)
+            c_f = c.float()
+            mean_c = c_f.mean()
+            if mean_c > 0:
+                delta = torch.sign(mean_c - c_f)
+                blk.moe.expert_bias.add_(float(gamma) * delta)
+                max_to_mean.append(float((c_f.max() / (mean_c + 1e-6)).item()))
+            dead_total += int((c == 0).sum().item())
+            c.zero_()
+            blk.moe.bucket_counts.zero_()
+
+        return {
+            "moe/max_to_mean_load": sum(max_to_mean) / max(1, len(max_to_mean)),
+            "moe/dead_experts_avg": float(dead_total) / float(len(self.blocks)),
+        }

@@ -62,6 +62,7 @@ def parse_args():
     p.add_argument("--meta_parquet", type=str, default="")
     p.add_argument("--flux2_repo", type=str, default="black-forest-labs/FLUX.2-dev")
     p.add_argument("--max_samples", type=int, default=3_000_000)
+    p.add_argument("--max_cache_gb", type=float, default=0.0, help="Stop precaching once output_dir reaches this size in GB (0 = no cap)")
     p.add_argument("--samples_per_shard", type=int, default=10_000)
     p.add_argument("--start_shard", type=int, default=0)
     p.add_argument("--num_shards", type=int, default=0, help="0 = all available Danbooru2026 shards")
@@ -273,8 +274,11 @@ def main():
         f"short_side={args.short_side} max_long={args.max_long_side}",
         flush=True,
     )
-    if total_cached >= args.max_samples:
-        print(f"[done] Already cached {total_cached:,} >= {args.max_samples:,}. Nothing to do!", flush=True)
+    def _dir_size_gb(d: Path) -> float:
+        return sum(f.stat().st_size for f in d.glob("shard_*") if f.is_file()) / (1024.0 ** 3)
+
+    if args.max_cache_gb > 0 and _dir_size_gb(out_dir) >= args.max_cache_gb:
+        print(f"[done] Cache already >= {args.max_cache_gb:.1f} GB ({_dir_size_gb(out_dir):.1f} GB). Nothing to do!", flush=True)
         return
 
     index = CompactDanbooruIndex.load_or_build(
@@ -368,7 +372,7 @@ def main():
                         f"{ips:.1f} img/s | ETA {eta_h:.2f}h",
                         flush=True,
                     )
-                    if total_cached >= args.max_samples:
+                    if total_cached >= args.max_samples or (args.max_cache_gb > 0 and _dir_size_gb(out_dir) >= args.max_cache_gb):
                         return
 
     # Prefetch next tar shard in background while GPU encodes current shard
@@ -383,7 +387,7 @@ def main():
         )
 
         for idx_s, rel_shard in enumerate(pending_shards):
-            if total_cached >= args.max_samples:
+            if total_cached >= args.max_samples or (args.max_cache_gb > 0 and _dir_size_gb(out_dir) >= args.max_cache_gb):
                 break
             local_tar = next_fut.result()
             if idx_s + 1 < len(pending_shards):
