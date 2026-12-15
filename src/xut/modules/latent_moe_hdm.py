@@ -221,28 +221,29 @@ class LatentMoEFFN(nn.Module):
         sorted_w = flat_w[order]
 
         counts = torch.bincount(sorted_exp, minlength=self.num_routed_experts)
-        nz_experts = torch.nonzero(counts, as_tuple=False).squeeze(-1).tolist()
-        counts_list = counts.tolist()
+        z_sorted = z[sorted_tok].contiguous()
 
-        z_sorted = z[sorted_tok]
-        out_sorted = torch.empty_like(z_sorted)
-
-        cur = 0
-        for e in nz_experts:
-            cnt = counts_list[e]
-            # Find slice start using cumulative sum up to e? Wait: nz_experts skips 0s, so use offsets!
-            break
-
-        # Compute exact prefix offsets cleanly
-        offsets = counts.cumsum(0).tolist()
-        for e in nz_experts:
-            end = offsets[e]
-            start = end - counts_list[e]
-            z_e = z_sorted[start:end]
-            gu = F.linear(z_e, self.w_gate_up[e].to(z_e.dtype))
+        if hasattr(F, "grouped_mm") and z_sorted.is_cuda:
+            offs = counts.cumsum(0, dtype=torch.int32)
+            w1 = self.w_gate_up.to(z_sorted.dtype).transpose(-1, -2)
+            w2 = self.w_down_exp.to(z_sorted.dtype).transpose(-1, -2)
+            gu = F.grouped_mm(z_sorted, w1, offs=offs)
             g_e, u_e = gu.chunk(2, dim=-1)
-            h_e = F.silu(g_e) * u_e
-            out_sorted[start:end] = F.linear(h_e, self.w_down_exp[e].to(z_e.dtype))
+            h_e = (F.silu(g_e) * u_e).contiguous()
+            out_sorted = F.grouped_mm(h_e, w2, offs=offs)
+        else:
+            nz_experts = torch.nonzero(counts, as_tuple=False).squeeze(-1).tolist()
+            counts_list = counts.tolist()
+            offsets = counts.cumsum(0).tolist()
+            out_sorted = torch.empty_like(z_sorted)
+            for e in nz_experts:
+                end = offsets[e]
+                start = end - counts_list[e]
+                z_e = z_sorted[start:end]
+                gu = F.linear(z_e, self.w_gate_up[e].to(z_e.dtype))
+                g_e, u_e = gu.chunk(2, dim=-1)
+                h_e = F.silu(g_e) * u_e
+                out_sorted[start:end] = F.linear(h_e, self.w_down_exp[e].to(z_e.dtype))
 
         weighted = out_sorted * sorted_w.to(out_sorted.dtype)
         z_out = torch.zeros_like(z)
