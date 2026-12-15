@@ -71,7 +71,7 @@ def parse_args():
     p.add_argument("--snap_multiple", type=int, default=16)
     p.add_argument("--encode_batch_size", type=int, default=64)
     p.add_argument("--decode_workers", type=int, default=8)
-    p.add_argument("--cache_dtype", type=str, default="fp8", choices=["fp8", "fp16", "bf16"])
+    p.add_argument("--cache_dtype", type=str, default="int8", choices=["int8", "fp8", "fp16", "bf16"])
     p.add_argument("--sample_mode", type=str, default="mode", choices=["mode", "sample"])
     p.add_argument("--rating_filter", type=str, default="", help="Empty = no filter")
     p.add_argument("--min_score", type=int, default=-999999)
@@ -84,6 +84,8 @@ def parse_args():
 
 
 def get_cache_dtype(name: str) -> torch.dtype:
+    if name == "int8":
+        return torch.int8
     if name == "fp8":
         return torch.float8_e4m3fn
     if name == "fp16":
@@ -125,7 +127,7 @@ def encode_bucket_batch(
     amp_dtype: torch.dtype,
     out_dtype: torch.dtype,
     sample_mode: str,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     batch_u8 = torch.from_numpy(np.stack(arrs, axis=0)).to(device=device, non_blocking=True)
     x = batch_u8.to(dtype=amp_dtype).mul_(1.0 / 127.5).sub_(1.0)
     with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
@@ -133,15 +135,20 @@ def encode_bucket_batch(
         z32 = dist.mode() if sample_mode == "mode" else dist.sample()
     z128 = patchify_flux2_latents(z32.float())
     z_norm = (z128 - bn_mean) / bn_std
+    if out_dtype == torch.int8:
+        scale = (z_norm.abs().amax(dim=(1, 2, 3), keepdim=True).clamp_min(1e-6) / 127.0).to(torch.float16)
+        q = torch.round(z_norm / scale.float()).clamp(-127.0, 127.0).to(torch.int8)
+        return q.cpu(), scale.cpu()
     if out_dtype == torch.float8_e4m3fn:
         z_norm = z_norm.clamp(-440.0, 440.0)
-    return z_norm.to(dtype=out_dtype).cpu()
+    return z_norm.to(dtype=out_dtype).cpu(), None
 
 
 def flush_output_shard(
     out_dir: Path,
     shard_idx: int,
     bucket_latents: dict[tuple[int, int], list[torch.Tensor]],
+    bucket_scales: dict[tuple[int, int], list[torch.Tensor]],
     bucket_captions: dict[tuple[int, int], list[str]],
     cache_dtype_name: str,
     source_shards_seen: list[str],
@@ -158,6 +165,9 @@ def flush_output_shard(
         key = f"{lh}x{lw}"
         cat = torch.cat(t_list, dim=0).contiguous()
         tensors[f"lat_{key}"] = cat
+        s_list = bucket_scales.get((lh, lw))
+        if s_list:
+            tensors[f"scale_{key}"] = torch.cat(s_list, dim=0).contiguous()
         meta_buckets[key] = list(bucket_captions[(lh, lw)])
         total += int(cat.size(0))
 
@@ -206,6 +216,7 @@ def flush_output_shard(
             meta_path.unlink(missing_ok=True)
 
     bucket_latents.clear()
+    bucket_scales.clear()
     bucket_captions.clear()
     return total
 
@@ -321,6 +332,7 @@ def main():
         print("[vae] Compiled vae.encoder with torch.compile(dynamic=True)", flush=True)
 
     bucket_latents: dict[tuple[int, int], list[torch.Tensor]] = defaultdict(list)
+    bucket_scales: dict[tuple[int, int], list[torch.Tensor]] = defaultdict(list)
     bucket_captions: dict[tuple[int, int], list[str]] = defaultdict(list)
     pending_imgs: dict[tuple[int, int], list[tuple[np.ndarray, str]]] = defaultdict(list)
     buffered_count = 0
@@ -338,11 +350,13 @@ def main():
                 del items[:take]
                 arrs = [c[0] for c in chunk]
                 caps = [c[1] for c in chunk]
-                lat = encode_bucket_batch(
+                lat, sc = encode_bucket_batch(
                     vae, arrs, bn_mean, bn_std, device, amp_dtype, out_dtype, args.sample_mode
                 )
                 lh, lw = h_px // 16, w_px // 16
                 bucket_latents[(lh, lw)].append(lat)
+                if sc is not None:
+                    bucket_scales[(lh, lw)].append(sc)
                 bucket_captions[(lh, lw)].extend(caps)
                 buffered_count += take
                 session_encoded += take
@@ -352,6 +366,7 @@ def main():
                         out_dir,
                         next_shard_idx,
                         bucket_latents,
+                        bucket_scales,
                         bucket_captions,
                         args.cache_dtype,
                         shard_sources_cur,
@@ -462,6 +477,7 @@ def main():
                     out_dir,
                     next_shard_idx,
                     bucket_latents,
+                    bucket_scales,
                     bucket_captions,
                     args.cache_dtype,
                     shard_sources_cur,

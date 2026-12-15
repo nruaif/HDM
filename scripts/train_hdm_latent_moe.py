@@ -274,6 +274,9 @@ class PrecachedFlux2Dataset(IterableDataset):
                 rng.shuffle(pairs)
                 for b_key, idx in pairs:
                     z_full = tensors[f"lat_{b_key}"][idx].float()
+                    sc_key = f"scale_{b_key}"
+                    if sc_key in tensors:
+                        z_full = z_full * tensors[sc_key][idx].float()
                     z_crop, pos_map, log_ar = shifted_square_crop_latent(
                         z_full, crop_lat_size=self.crop_lat_size, patch_size=1
                     )
