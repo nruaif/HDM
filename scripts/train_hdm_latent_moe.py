@@ -236,7 +236,7 @@ class PrecachedFlux2Dataset(IterableDataset):
         self.tag_dropout = float(tag_dropout)
         self.cfg_drop_prob = float(cfg_drop_prob)
         self.seed = int(seed)
-        self.shards = sorted(self.cache_dir.glob("shard_*.safetensors"))
+        self.shards = sorted(self.cache_dir.rglob("shard_*.safetensors"))
         if not self.shards:
             raise FileNotFoundError(f"No shard_*.safetensors found in {self.cache_dir}!")
 
