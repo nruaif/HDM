@@ -38,6 +38,11 @@ class LatentMoEConfig:
     tread_rate: float = 0.0
     tread_start: int = 2
     tread_end: int = 22
+    use_logit_qb: bool = False
+    qb_low_mult: float = 0.8
+    qb_high_mult: float = 1.6
+    qb_alpha: float = 0.1
+    qb_subsample: int = 2048
 
     @property
     def head_dim(self) -> int:
@@ -155,6 +160,11 @@ class LatentMoEFFN(nn.Module):
         self.latent_dim = ell
         self.num_routed_experts = n_exp
         self.top_k = cfg.top_k
+        self.use_logit_qb = bool(cfg.use_logit_qb)
+        self.qb_low_mult = float(cfg.qb_low_mult)
+        self.qb_high_mult = float(cfg.qb_high_mult)
+        self.qb_alpha = float(cfg.qb_alpha)
+        self.qb_subsample = int(cfg.qb_subsample)
 
         # Shared expert in full dim d
         self.shared_gate_up = nn.Linear(d, 2 * ms, bias=False)
@@ -165,6 +175,8 @@ class LatentMoEFFN(nn.Module):
         self.register_buffer("expert_bias", torch.zeros(n_exp, dtype=torch.float32))
         self.register_buffer("step_counts", torch.zeros(n_exp, dtype=torch.long), persistent=False)
         self.register_buffer("bucket_counts", torch.zeros(3, n_exp, dtype=torch.long), persistent=False)
+        self.register_buffer("qb_target_sum", torch.zeros(n_exp, dtype=torch.float32), persistent=False)
+        self.register_buffer("qb_target_n", torch.zeros(1, dtype=torch.float32), persistent=False)
 
         # Latent projections for routed path
         self.w_down = nn.Linear(d, ell, bias=False)
@@ -178,32 +190,75 @@ class LatentMoEFFN(nn.Module):
         g, u = self.shared_gate_up(h).chunk(2, dim=-1)
         return self.shared_down(F.silu(g) * u)
 
+    @torch.compiler.disable
+    @torch.no_grad()
+    def _record_routing_stats(
+        self,
+        logits: torch.Tensor,
+        sel_scores: torch.Tensor,
+        topk_idx: torch.Tensor,
+        t_scalar: torch.Tensor | None,
+    ):
+        flat_idx = topk_idx.reshape(-1)
+        c = torch.bincount(flat_idx, minlength=self.num_routed_experts)
+        self.step_counts.add_(c)
+
+        if self.use_logit_qb:
+            # Exact per-token threshold tau_{t,-e} on a subsampled token slice for interval QB
+            m_tot = logits.size(0) * logits.size(1)
+            log_2d = logits.reshape(m_tot, self.num_routed_experts)
+            sel_2d = sel_scores.reshape(m_tot, self.num_routed_experts)
+            if m_tot > self.qb_subsample:
+                stride = max(1, m_tot // self.qb_subsample)
+                log_2d = log_2d[::stride][: self.qb_subsample]
+                sel_2d = sel_2d[::stride][: self.qb_subsample]
+
+            k = self.top_k
+            top_vals = torch.topk(sel_2d, k=k + 1, dim=-1).values  # [S, K+1]
+            tau_k = top_vals[:, k - 1 : k]  # threshold for non-selected experts
+            tau_kp1 = top_vals[:, k : k + 1]  # threshold for selected experts
+            is_sel = sel_2d >= tau_k
+            tau = torch.where(is_sel, tau_kp1, tau_k)
+            margins = log_2d - tau  # [S, N]
+
+            q_uniform = float(k) / float(self.num_routed_experts)
+            q_min = max(1e-4, min(0.99, q_uniform * self.qb_low_mult))
+            q_max = max(q_min, min(0.99, q_uniform * self.qb_high_mult))
+
+            # b_low <= b_high; clamp(0, b_low, b_high) gives 0 inside [q_min, q_max], boost below q_min, cap above q_max
+            b_low = -torch.quantile(margins, 1.0 - q_min, dim=0)
+            b_high = -torch.quantile(margins, 1.0 - q_max, dim=0)
+            b_target = torch.clamp(torch.zeros_like(b_low), min=b_low, max=b_high)
+            self.qb_target_sum.add_(b_target)
+            self.qb_target_n.add_(1.0)
+
+        if t_scalar is not None:
+            b_sz = logits.size(0)
+            t_b = t_scalar.reshape(b_sz).float()
+            idx_b = topk_idx.reshape(b_sz, -1)
+            high_m = t_b >= 0.67
+            mid_m = (t_b >= 0.33) & (t_b < 0.67)
+            low_m = t_b < 0.33
+            if high_m.any():
+                self.bucket_counts[0].add_(torch.bincount(idx_b[high_m].reshape(-1), minlength=self.num_routed_experts))
+            if mid_m.any():
+                self.bucket_counts[1].add_(torch.bincount(idx_b[mid_m].reshape(-1), minlength=self.num_routed_experts))
+            if low_m.any():
+                self.bucket_counts[2].add_(torch.bincount(idx_b[low_m].reshape(-1), minlength=self.num_routed_experts))
+
     def route(self, h: torch.Tensor, t_scalar: torch.Tensor | None = None):
         logits = F.linear(h.float(), self.router_weight.float())  # [B, T, N]
         scores = torch.sigmoid(logits)
-        sel_scores = scores + self.expert_bias[None, None, :]
+        if self.use_logit_qb:
+            sel_scores = logits + self.expert_bias[None, None, :]
+        else:
+            sel_scores = scores + self.expert_bias[None, None, :]
         topk_idx = torch.topk(sel_scores, k=self.top_k, dim=-1).indices  # [B, T, K]
         weights = scores.gather(-1, topk_idx)
         weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-6)
 
         if self.training:
-            with torch.no_grad():
-                flat_idx = topk_idx.reshape(-1)
-                c = torch.bincount(flat_idx, minlength=self.num_routed_experts)
-                self.step_counts.add_(c)
-                if t_scalar is not None:
-                    b_sz = h.size(0)
-                    t_b = t_scalar.reshape(b_sz).float()
-                    idx_b = topk_idx.reshape(b_sz, -1)
-                    high_m = t_b >= 0.67
-                    mid_m = (t_b >= 0.33) & (t_b < 0.67)
-                    low_m = t_b < 0.33
-                    if high_m.any():
-                        self.bucket_counts[0].add_(torch.bincount(idx_b[high_m].reshape(-1), minlength=self.num_routed_experts))
-                    if mid_m.any():
-                        self.bucket_counts[1].add_(torch.bincount(idx_b[mid_m].reshape(-1), minlength=self.num_routed_experts))
-                    if low_m.any():
-                        self.bucket_counts[2].add_(torch.bincount(idx_b[low_m].reshape(-1), minlength=self.num_routed_experts))
+            self._record_routing_stats(logits, sel_scores, topk_idx, t_scalar)
         return topk_idx, weights.to(h.dtype), logits
 
     @torch.compiler.disable
@@ -435,30 +490,49 @@ class LatentMoEHDM(nn.Module):
         return self._unpatchify(vis_out, gh, gw)
 
     @torch.no_grad()
+    def reset_expert_biases(self):
+        for blk in self.blocks:
+            blk.moe.expert_bias.zero_()
+
+    @torch.no_grad()
     def update_expert_biases(self, gamma: float = 1e-3, distributed: bool = False) -> dict[str, float]:
         if gamma <= 0.0:
             for blk in self.blocks:
                 blk.moe.step_counts.zero_()
                 blk.moe.bucket_counts.zero_()
+                blk.moe.qb_target_sum.zero_()
+                blk.moe.qb_target_n.zero_()
             return {}
 
         max_to_mean = []
+        min_to_mean = []
         dead_total = 0
         for blk in self.blocks:
-            c = blk.moe.step_counts
+            moe = blk.moe
+            c = moe.step_counts
             if distributed and torch.distributed.is_initialized():
                 torch.distributed.all_reduce(c, op=torch.distributed.ReduceOp.SUM)
             c_f = c.float()
             mean_c = c_f.mean()
             if mean_c > 0:
-                delta = torch.sign(mean_c - c_f)
-                blk.moe.expert_bias.add_(float(gamma) * delta)
+                if self.cfg.use_logit_qb and float(moe.qb_target_n.item()) > 0.0:
+                    b_target = moe.qb_target_sum / moe.qb_target_n.clamp_min(1.0)
+                    if distributed and torch.distributed.is_initialized():
+                        torch.distributed.all_reduce(b_target, op=torch.distributed.ReduceOp.AVG)
+                    moe.expert_bias.lerp_(b_target, min(1.0, float(self.cfg.qb_alpha)))
+                else:
+                    delta = torch.sign(mean_c - c_f)
+                    moe.expert_bias.add_(float(gamma) * delta)
                 max_to_mean.append(float((c_f.max() / (mean_c + 1e-6)).item()))
+                min_to_mean.append(float((c_f.min() / (mean_c + 1e-6)).item()))
             dead_total += int((c == 0).sum().item())
             c.zero_()
-            blk.moe.bucket_counts.zero_()
+            moe.bucket_counts.zero_()
+            moe.qb_target_sum.zero_()
+            moe.qb_target_n.zero_()
 
         return {
             "moe/max_to_mean_load": sum(max_to_mean) / max(1, len(max_to_mean)),
+            "moe/min_to_mean_load": sum(min_to_mean) / max(1, len(min_to_mean)),
             "moe/dead_experts_avg": float(dead_total) / float(len(self.blocks)),
         }

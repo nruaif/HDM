@@ -79,6 +79,11 @@ def parse_args():
     p.add_argument("--min_lr_ratio", type=float, default=0.1)
     p.add_argument("--max_grad_norm", type=float, default=1.0)
     p.add_argument("--bias_gamma", type=float, default=1e-3, help="Aux-loss-free expert_bias update rate")
+    p.add_argument("--logit_qb", action="store_true", help="Use Logit-Space Quantile Balancing with asymmetric load slack")
+    p.add_argument("--qb_low_mult", type=float, default=0.8, help="Lower load bound multiplier for QB slack")
+    p.add_argument("--qb_high_mult", type=float, default=1.6, help="Upper load bound multiplier for QB slack")
+    p.add_argument("--qb_alpha", type=float, default=0.1, help="Moving QB EMA smoothing rate")
+    p.add_argument("--reset_expert_bias", action="store_true", help="Reset loaded expert_bias to 0 (e.g. when hot-switching from sigmoid to logit QB)")
     p.add_argument("--tread_rate", type=float, default=0.0, help="TREAD visual token drop rate across middle blocks (e.g. 0.5)")
     p.add_argument("--tread_start", type=int, default=2)
     p.add_argument("--tread_end", type=int, default=22)
@@ -446,6 +451,10 @@ def main():
         tread_rate=args.tread_rate,
         tread_start=args.tread_start,
         tread_end=args.tread_end,
+        use_logit_qb=args.logit_qb,
+        qb_low_mult=args.qb_low_mult,
+        qb_high_mult=args.qb_high_mult,
+        qb_alpha=args.qb_alpha,
     )
     raw_model = LatentMoEHDM(cfg).to(device)
     raw_model.set_grad_ckpt(args.grad_ckpt)
@@ -460,6 +469,10 @@ def main():
             start_step = int(json.loads(mp.read_text(encoding="utf-8")).get("step", 0))
         if rank == 0:
             print(f"[init] Resumed LatentMoE-HDM from {resume_file} (step={start_step})", flush=True)
+        if args.reset_expert_bias:
+            raw_model.reset_expert_biases()
+            if rank == 0:
+                print("[init] Reset expert_bias buffers to 0.0 for Logit-QB hot-switch", flush=True)
 
     # Store 2.72B routed expert weights natively in BF16 (zero forward casts for F.grouped_mm, saves ~11GB VRAM)
     if device.type == "cuda":
