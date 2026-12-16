@@ -76,7 +76,10 @@ def parse_args():
     p.add_argument("--weight_decay", type=float, default=0.05)
     p.add_argument("--muon_wd", type=float, default=0.01)
     p.add_argument("--warmup_steps", type=int, default=2000)
+    p.add_argument("--lr_schedule", type=str, default="cosine", choices=["cosine", "constant"])
     p.add_argument("--min_lr_ratio", type=float, default=0.1)
+    p.add_argument("--timestep_schedule", type=str, default="logit_normal", choices=["logit_normal", "moss"])
+    p.add_argument("--val_shift", type=float, default=1.0, help="Inference Euler timestep shift (3.0 for MOSS-Image)")
     p.add_argument("--max_grad_norm", type=float, default=1.0)
     p.add_argument("--bias_gamma", type=float, default=1e-3, help="Aux-loss-free expert_bias update rate")
     p.add_argument("--logit_qb", action="store_true", help="Use Logit-Space Quantile Balancing with asymmetric load slack")
@@ -337,9 +340,15 @@ def run_validation(raw_model: LatentMoEHDM, ema_sd, te, tokenizer, val_prompts, 
 
     gen = torch.Generator(device=device).manual_seed(args.seed)
     z = torch.randn((n, 128, lh, lw), device=device, dtype=torch.float32, generator=gen)
-    dt = 1.0 / float(args.val_steps)
+    u_grid = torch.linspace(1.0, 0.0, args.val_steps + 1, device=device, dtype=torch.float32)
+    s_val = float(args.val_shift)
+    if s_val != 1.0:
+        sigmas = (s_val * u_grid) / (1.0 + (s_val - 1.0) * u_grid)
+    else:
+        sigmas = u_grid
     for i in range(args.val_steps):
-        t_val = 1.0 - i * dt
+        t_val = float(sigmas[i].item())
+        dt = float((sigmas[i] - sigmas[i + 1]).item())
         t_vec = torch.full((2 * n,), t_val, device=device, dtype=torch.float32)
         with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
             v_both = raw_model(
@@ -387,11 +396,69 @@ def run_validation(raw_model: LatentMoEHDM, ema_sd, te, tokenizer, val_prompts, 
     raw_model.train()
 
 
-def lr_mult(step: int, warmup: int, total: int, min_ratio: float) -> float:
+def lr_mult(step: int, warmup: int, total: int, min_ratio: float, schedule: str = "cosine") -> float:
     if warmup > 0 and step < warmup:
         return float(step + 1) / float(warmup)
+    if schedule == "constant":
+        return 1.0
     prog = min(1.0, float(step - warmup) / float(max(1, total - warmup)))
     return min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + math.cos(math.pi * prog))
+
+
+_MOSS_CDF_CACHE: dict[tuple[float, float, float, float], torch.Tensor] = {}
+
+
+def _get_moss_truncated_probs(mu: float, s: float, cutoff_a: float, rho: float, device: torch.device, T: int = 1000) -> torch.Tensor:
+    key = (mu, s, cutoff_a, rho)
+    probs = _MOSS_CDF_CACHE.get(key)
+    if probs is None:
+        # Exact MOSS-Image Eq. (4): F(x) = 1 - Phi((log((1-x)/x) - mu) / s)
+        edges = torch.linspace(0.0, cutoff_a, T + 1, dtype=torch.float64)
+        # F(0) = 0, F(x) for x in (0, 1)
+        x_in = edges[1:].clamp(1e-9, 1.0 - 1e-9)
+        z_arg = (torch.log((1.0 - x_in) / x_in) - mu) / s
+        f_vals = torch.zeros(T + 1, dtype=torch.float64)
+        f_vals[1:] = 1.0 - 0.5 * (1.0 + torch.erf(z_arg / math.sqrt(2.0)))
+        fa = f_vals[-1].clamp_min(1e-12)
+        p = (1.0 - rho) * (f_vals[1:] - f_vals[:-1]) / fa + (rho / float(T))
+        p = (p / p.sum()).to(dtype=torch.float32)
+        _MOSS_CDF_CACHE[key] = p
+        probs = p
+    return probs.to(device)
+
+
+def sample_timesteps(batch_size: int, step: int, total_steps: int, schedule: str, device: torch.device) -> torch.Tensor:
+    """Returns timesteps t in (0, 1] of shape [B, 1, 1, 1]."""
+    if schedule != "moss":
+        return torch.sigmoid(torch.randn(batch_size, 1, 1, 1, device=device))
+
+    frac = float(step) / float(max(1, total_steps))
+    T = 1000
+    if frac <= 0.4516:
+        # Phase 1 (Table 6: steps 1-140k/310k): shift=3, (mu=0, s=1), full-noise override=0.01
+        u = torch.sigmoid(torch.randn(batch_size, device=device))
+        k = torch.clamp((u * T).floor().long(), 0, T - 1)
+        u_grid = 1.0 - k.float() / float(T)  # descending grid in (0, 1]
+        t = (3.0 * u_grid) / (1.0 + 2.0 * u_grid)
+        override = torch.rand(batch_size, device=device) < 0.01
+        t = torch.where(override, torch.ones_like(t), t)
+    elif frac <= 0.6677:
+        # Phase 2 (140k-207k/310k): shift=1, (mu=-1.45, s=1.05), S=1-sigmoid(Z), full-noise override=0.01
+        z = torch.randn(batch_size, device=device) * 1.05 - 1.45
+        t = (1.0 - torch.sigmoid(z)).clamp(1.0 / T, 1.0)
+        override = torch.rand(batch_size, device=device) < 0.01
+        t = torch.where(override, torch.ones_like(t), t)
+    elif frac <= 0.8839:
+        # Phase 3 (207k-274k/310k): shift=1, (mu=-1.45, s=1.05), cutoff=0.95, rho=0
+        probs = _get_moss_truncated_probs(-1.45, 1.05, 0.95, 0.0, device, T=T)
+        idx = torch.multinomial(probs, batch_size, replacement=True)
+        t = (idx.float() + 1.0) / float(T)
+    else:
+        # Phase 4 (274k-310k/310k): shift=1, (mu=-1.09, s=0.95), cutoff=0.95, rho=0.01
+        probs = _get_moss_truncated_probs(-1.09, 0.95, 0.95, 0.01, device, T=T)
+        idx = torch.multinomial(probs, batch_size, replacement=True)
+        t = (idx.float() + 1.0) / float(T)
+    return t.view(batch_size, 1, 1, 1)
 
 
 def save_checkpoint(raw_model: LatentMoEHDM, ema_sd, out_dir: Path, step: int, save_dtype, keep_last_n: int):
@@ -530,7 +597,7 @@ def main():
     log_n = 0
 
     for step in range(start_step + 1, args.steps + 1):
-        mult = lr_mult(step - 1, args.warmup_steps, args.steps, args.min_lr_ratio)
+        mult = lr_mult(step - 1, args.warmup_steps, args.steps, args.min_lr_ratio, args.lr_schedule)
         for name, opt, base_lr in opts:
             if base_lr is not None:
                 for pg in opt.param_groups:
@@ -549,7 +616,7 @@ def main():
             ctx = encode_hdm_text(tokenizer, te, caps, device, amp_dtype, args.max_txt_len, ctx_dim)
 
             noise = torch.randn_like(z0)
-            t = torch.sigmoid(torch.randn(z0.size(0), 1, 1, 1, device=device))
+            t = sample_timesteps(z0.size(0), step, args.steps, args.timestep_schedule, device)
             z_t = (1.0 - t) * z0 + t * noise
             v_target = noise - z0
 
