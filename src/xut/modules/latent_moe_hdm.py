@@ -206,6 +206,16 @@ class LatentMoEFFN(nn.Module):
                         self.bucket_counts[2].add_(torch.bincount(idx_b[low_m].reshape(-1), minlength=self.num_routed_experts))
         return topk_idx, weights.to(h.dtype), logits
 
+    @torch.compiler.disable
+    def _run_grouped_mm(self, z_sorted: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+        offs = counts.cumsum(0, dtype=torch.int32)
+        w1 = self.w_gate_up if self.w_gate_up.dtype == z_sorted.dtype else self.w_gate_up.to(z_sorted.dtype)
+        w2 = self.w_down_exp if self.w_down_exp.dtype == z_sorted.dtype else self.w_down_exp.to(z_sorted.dtype)
+        gu = F.grouped_mm(z_sorted, w1.transpose(-1, -2), offs=offs)
+        g_e, u_e = gu.chunk(2, dim=-1)
+        h_e = (F.silu(g_e) * u_e).contiguous()
+        return F.grouped_mm(h_e, w2.transpose(-1, -2), offs=offs)
+
     def forward(self, h: torch.Tensor, t_scalar: torch.Tensor | None = None) -> torch.Tensor:
         b, seq_len, _ = h.shape
         y_shared = self._compute_shared(h)
@@ -213,9 +223,14 @@ class LatentMoEFFN(nn.Module):
         topk_idx, weights, _ = self.route(h, t_scalar=t_scalar)  # [B, T, K]
         z = self.w_down(h).reshape(b * seq_len, self.latent_dim)  # [M, ell]
 
-        # Token-sorted expert dispatch
-        flat_exp = topk_idx.reshape(-1)  # [M * K]
-        flat_tok = torch.arange(b * seq_len, device=h.device).unsqueeze(1).expand(-1, self.top_k).reshape(-1)
+        # Token-sorted expert dispatch (int32 indices halve radix-sort bandwidth)
+        flat_exp = topk_idx.reshape(-1).to(torch.int32)  # [M * K]
+        flat_tok = (
+            torch.arange(b * seq_len, device=h.device, dtype=torch.int32)
+            .unsqueeze(1)
+            .expand(-1, self.top_k)
+            .reshape(-1)
+        )
         flat_w = weights.reshape(-1, 1)  # [M * K, 1]
 
         order = torch.argsort(flat_exp, stable=False)
@@ -227,13 +242,7 @@ class LatentMoEFFN(nn.Module):
         z_sorted = z[sorted_tok].contiguous()
 
         if hasattr(F, "grouped_mm") and z_sorted.is_cuda:
-            offs = counts.cumsum(0, dtype=torch.int32)
-            w1 = self.w_gate_up.to(z_sorted.dtype).transpose(-1, -2)
-            w2 = self.w_down_exp.to(z_sorted.dtype).transpose(-1, -2)
-            gu = F.grouped_mm(z_sorted, w1, offs=offs)
-            g_e, u_e = gu.chunk(2, dim=-1)
-            h_e = (F.silu(g_e) * u_e).contiguous()
-            out_sorted = F.grouped_mm(h_e, w2, offs=offs)
+            out_sorted = self._run_grouped_mm(z_sorted, counts)
         else:
             nz_experts = torch.nonzero(counts, as_tuple=False).squeeze(-1).tolist()
             counts_list = counts.tolist()
@@ -250,7 +259,7 @@ class LatentMoEFFN(nn.Module):
 
         weighted = out_sorted * sorted_w.to(out_sorted.dtype)
         z_out = torch.zeros_like(z)
-        z_out.index_add_(0, sorted_tok, weighted)
+        z_out.index_add_(0, sorted_tok.long(), weighted)
 
         y_routed = self.w_up(z_out.view(b, seq_len, self.latent_dim))
         return y_shared + y_routed
@@ -318,6 +327,21 @@ class LatentMoEHDM(nn.Module):
 
     def set_grad_ckpt(self, enabled: bool):
         self.grad_ckpt = bool(enabled)
+
+    def cast_experts_dtype(self, dtype: torch.dtype):
+        """Store packed 3D routed expert weights natively in BF16 (zero forward cast for F.grouped_mm)."""
+        for blk in self.blocks:
+            blk.moe.w_gate_up.data = blk.moe.w_gate_up.data.to(dtype)
+            blk.moe.w_down_exp.data = blk.moe.w_down_exp.data.to(dtype)
+
+    def compile_blocks(self, mode: str = "default", dynamic: bool = True):
+        from torch import _dynamo
+
+        _dynamo.config.cache_size_limit = max(getattr(_dynamo.config, "cache_size_limit", 8), 64)
+        self.adaln_single = torch.compile(self.adaln_single, mode=mode, dynamic=dynamic)
+        for i, blk in enumerate(self.blocks):
+            self.blocks[i] = torch.compile(blk, mode=mode, dynamic=dynamic)
+        return self
 
     def count_params(self) -> tuple[int, int]:
         total = sum(p.numel() for p in self.parameters())

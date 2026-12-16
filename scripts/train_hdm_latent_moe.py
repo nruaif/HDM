@@ -88,6 +88,7 @@ def parse_args():
     p.add_argument("--ema_start_step", type=int, default=1000)
     p.add_argument("--num_workers", type=int, default=4)
     p.add_argument("--grad_ckpt", action="store_true")
+    p.add_argument("--compile", action="store_true", help="torch.compile blocks, Qwen3 TE, and Newton-Schulz")
     p.add_argument("--seed", type=int, default=42)
 
     # Validation & Checkpointing
@@ -389,7 +390,10 @@ def lr_mult(step: int, warmup: int, total: int, min_ratio: float) -> float:
 
 
 def save_checkpoint(raw_model: LatentMoEHDM, ema_sd, out_dir: Path, step: int, save_dtype, keep_last_n: int):
-    raw_sd = cast_state_dict_floating({k: v.detach().cpu() for k, v in raw_model.state_dict().items()}, save_dtype)
+    raw_sd = cast_state_dict_floating(
+        {k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v.detach().cpu() for k, v in raw_model.state_dict().items()},
+        save_dtype,
+    )
     sp = out_dir / f"hdm_moe_step_{step:07d}.safetensors"
     lp = out_dir / "hdm_moe_latest.safetensors"
     atomic_save_safetensors(raw_sd, sp)
@@ -449,12 +453,25 @@ def main():
     start_step = 0
     resume_file = args.resume or (str(out_dir / "hdm_moe_latest.safetensors") if args.auto_resume and (out_dir / "hdm_moe_latest.safetensors").is_file() else "")
     if resume_file and Path(resume_file).is_file():
-        raw_model.load_state_dict(load_file(resume_file, device="cpu"), strict=True)
+        sd = {k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v for k, v in load_file(resume_file, device="cpu").items()}
+        raw_model.load_state_dict(sd, strict=True)
         mp = Path(resume_file).with_suffix(".json")
         if mp.is_file():
             start_step = int(json.loads(mp.read_text(encoding="utf-8")).get("step", 0))
         if rank == 0:
             print(f"[init] Resumed LatentMoE-HDM from {resume_file} (step={start_step})", flush=True)
+
+    # Store 2.72B routed expert weights natively in BF16 (zero forward casts for F.grouped_mm, saves ~11GB VRAM)
+    if device.type == "cuda":
+        raw_model.cast_experts_dtype(amp_dtype)
+
+    if args.compile and device.type == "cuda":
+        global _zeropower_via_newtonschulz5
+        raw_model.compile_blocks(mode="default", dynamic=True)
+        te = torch.compile(te, mode="default", dynamic=True)
+        _zeropower_via_newtonschulz5 = torch.compile(_zeropower_via_newtonschulz5, mode="default")
+        if rank == 0:
+            print("[perf] Compiled LatentMoE blocks, Qwen3 TE, and Newton-Schulz with Triton", flush=True)
 
     if rank == 0:
         tot_p, act_p = raw_model.count_params()
