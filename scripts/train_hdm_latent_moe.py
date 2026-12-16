@@ -140,8 +140,11 @@ def _zeropower_via_newtonschulz5(G: torch.Tensor, steps: int = 5) -> torch.Tenso
 
 class BatchedExpertMuon(torch.optim.Optimizer):
     """
-    Exact Muon optimizer for packed 3D routed expert weights `[N_experts, out_dim, in_dim]`,
-    applying per-expert Newton-Schulz orthogonalization + Moonlight RMS LR scaling (`0.2 * sqrt(max(out, in))`).
+    DP-Sharded (ZeRO-1) Muon optimizer for packed 3D routed expert weights `[N_experts, out_dim, in_dim]`:
+      - Shards the `N_experts` dimension across DP ranks (each GPU runs 5-step Newton-Schulz on only
+        `N / world_size` experts and stores only `1 / world_size` of the momentum buffers!), then
+        syncs updated expert shards via `all_gather_into_tensor`.
+      - Applies Moonlight RMS LR scaling (`0.2 * sqrt(max(out, in))`).
     """
 
     def __init__(self, params, lr: float = 3e-4, momentum: float = 0.95, weight_decay: float = 0.01, ns_steps: int = 5):
@@ -150,6 +153,10 @@ class BatchedExpertMuon(torch.optim.Optimizer):
     @torch.no_grad()
     def step(self, closure=None):
         loss = closure() if closure is not None else None
+        use_shard = dist.is_initialized() and dist.get_world_size() > 1
+        rank = dist.get_rank() if use_shard else 0
+        world = dist.get_world_size() if use_shard else 1
+
         for group in self.param_groups:
             lr = group["lr"]
             beta = group["momentum"]
@@ -159,18 +166,34 @@ class BatchedExpertMuon(torch.optim.Optimizer):
                 if p.grad is None:
                     continue
                 g = p.grad
-                state = self.state[p]
-                if "momentum_buffer" not in state:
-                    state["momentum_buffer"] = torch.zeros_like(g)
-                buf = state["momentum_buffer"]
-                buf.lerp_(g, 1.0 - beta)
-                upd = g.lerp(buf, beta)  # Nesterov momentum
-                orth = _zeropower_via_newtonschulz5(upd, steps=ns_steps)
-                # Moonlight RMS-aligned LR scaling per expert matrix [out, in]
                 scale = 0.2 * math.sqrt(max(p.size(-2), p.size(-1)))
-                if wd > 0.0:
-                    p.mul_(1.0 - lr * wd)
-                p.add_(orth, alpha=-(lr * scale))
+                state = self.state[p]
+
+                if use_shard and p.ndim == 3 and (p.size(0) % world == 0):
+                    chunk = p.size(0) // world
+                    s0, s1 = rank * chunk, (rank + 1) * chunk
+                    g_loc = g[s0:s1]
+                    p_loc = p.data[s0:s1]
+                    if "momentum_buffer" not in state:
+                        state["momentum_buffer"] = torch.zeros_like(g_loc)
+                    buf = state["momentum_buffer"]
+                    buf.lerp_(g_loc, 1.0 - beta)
+                    upd = g_loc.lerp(buf, beta)
+                    orth = _zeropower_via_newtonschulz5(upd, steps=ns_steps)
+                    if wd > 0.0:
+                        p_loc.mul_(1.0 - lr * wd)
+                    p_loc.add_(orth, alpha=-(lr * scale))
+                    dist.all_gather_into_tensor(p.data, p_loc.contiguous())
+                else:
+                    if "momentum_buffer" not in state:
+                        state["momentum_buffer"] = torch.zeros_like(g)
+                    buf = state["momentum_buffer"]
+                    buf.lerp_(g, 1.0 - beta)
+                    upd = g.lerp(buf, beta)
+                    orth = _zeropower_via_newtonschulz5(upd, steps=ns_steps)
+                    if wd > 0.0:
+                        p.mul_(1.0 - lr * wd)
+                    p.add_(orth, alpha=-(lr * scale))
         return loss
 
 
