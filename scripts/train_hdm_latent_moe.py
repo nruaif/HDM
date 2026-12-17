@@ -90,6 +90,7 @@ def parse_args():
     p.add_argument("--tread_rate", type=float, default=0.0, help="TREAD visual token drop rate across middle blocks (e.g. 0.5)")
     p.add_argument("--tread_start", type=int, default=2)
     p.add_argument("--tread_end", type=int, default=22)
+    p.add_argument("--top_k", type=int, default=6, help="Number of active routed experts per token")
     p.add_argument("--cfg_drop_prob", type=float, default=0.1)
     p.add_argument("--tag_dropout", type=float, default=0.1)
     p.add_argument("--ema_decay", type=float, default=0.9999)
@@ -573,6 +574,7 @@ def main():
         text_in_dim=ctx_dim,
         vae_channels=128,
         patch_size=1,
+        top_k=args.top_k,
         tread_rate=args.tread_rate,
         tread_start=args.tread_start,
         tread_end=args.tread_end,
