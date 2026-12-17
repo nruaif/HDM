@@ -21,9 +21,17 @@ from torch.utils.checkpoint import checkpoint
 from .axial_rope import AxialRoPE, make_axial_pos
 
 try:
-    from .triton_grouped_gemm import triton_grouped_linear as _triton_grouped_linear
+    from .triton_grouped_gemm import (
+        triton_grouped_linear as _triton_grouped_linear,
+        triton_moe_permute as _triton_moe_permute,
+        triton_moe_weighted_unpermute as _triton_moe_weighted_unpermute,
+        triton_swiglu as _triton_swiglu,
+    )
 except Exception:
     _triton_grouped_linear = None
+    _triton_moe_permute = None
+    _triton_moe_weighted_unpermute = None
+    _triton_swiglu = None
 
 
 @dataclass
@@ -272,15 +280,33 @@ class LatentMoEFFN(nn.Module):
         return topk_idx, weights.to(h.dtype), logits, sel_scores
 
     @torch.compiler.disable
+    def _run_triton_moe(
+        self,
+        z: torch.Tensor,
+        weights_2d: torch.Tensor,
+        sorted_tok: torch.Tensor,
+        order: torch.Tensor,
+        counts: torch.Tensor,
+    ) -> torch.Tensor:
+        n_exp_tok = order.numel()
+        inv_order = torch.empty(n_exp_tok, device=z.device, dtype=torch.int32)
+        inv_order[order] = torch.arange(n_exp_tok, device=z.device, dtype=torch.int32)
+        inv_order_2d = inv_order.view(z.size(0), self.top_k)
+
+        z_sorted = _triton_moe_permute(z, sorted_tok, inv_order_2d, self.top_k)
+        offs = counts.cumsum(0, dtype=torch.int32)
+        w1 = self.w_gate_up if self.w_gate_up.dtype == z_sorted.dtype else self.w_gate_up.to(z_sorted.dtype)
+        w2 = self.w_down_exp if self.w_down_exp.dtype == z_sorted.dtype else self.w_down_exp.to(z_sorted.dtype)
+        gu = _triton_grouped_linear(z_sorted, w1, offs)
+        h_e = _triton_swiglu(gu)
+        out_sorted = _triton_grouped_linear(h_e, w2, offs)
+        return _triton_moe_weighted_unpermute(out_sorted, weights_2d.to(out_sorted.dtype), inv_order_2d)
+
+    @torch.compiler.disable
     def _run_grouped_mm(self, z_sorted: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
         offs = counts.cumsum(0, dtype=torch.int32)
         w1 = self.w_gate_up if self.w_gate_up.dtype == z_sorted.dtype else self.w_gate_up.to(z_sorted.dtype)
         w2 = self.w_down_exp if self.w_down_exp.dtype == z_sorted.dtype else self.w_down_exp.to(z_sorted.dtype)
-        if _triton_grouped_linear is not None and z_sorted.is_cuda:
-            gu = _triton_grouped_linear(z_sorted, w1, offs)
-            g_e, u_e = gu.chunk(2, dim=-1)
-            h_e = (F.silu(g_e) * u_e).contiguous()
-            return _triton_grouped_linear(h_e, w2, offs)
         gu = F.grouped_mm(z_sorted, w1.transpose(-1, -2), offs=offs)
         g_e, u_e = gu.chunk(2, dim=-1)
         h_e = (F.silu(g_e) * u_e).contiguous()
@@ -301,39 +327,39 @@ class LatentMoEFFN(nn.Module):
             .expand(-1, self.top_k)
             .reshape(-1)
         )
-        flat_w = weights.reshape(-1, 1)  # [M * K, 1]
 
         order = torch.argsort(flat_exp, stable=False)
-        sorted_exp = flat_exp[order]
         sorted_tok = flat_tok[order]
-        sorted_w = flat_w[order]
 
         flat_exp_i64 = topk_idx.reshape(-1).to(torch.int64)
         counts = torch.zeros(self.num_routed_experts, device=h.device, dtype=torch.int64)
         counts.scatter_add_(0, flat_exp_i64, torch.ones_like(flat_exp_i64))
         if self.training:
             self._record_routing_stats(logits, sel_scores, topk_idx, t_scalar, counts=counts)
-        z_sorted = z[sorted_tok].contiguous()
 
-        if hasattr(F, "grouped_mm") and z_sorted.is_cuda:
-            out_sorted = self._run_grouped_mm(z_sorted, counts)
+        if _triton_grouped_linear is not None and z.is_cuda:
+            z_out = self._run_triton_moe(z, weights.reshape(b * seq_len, self.top_k), sorted_tok, order, counts)
         else:
-            nz_experts = torch.nonzero(counts, as_tuple=False).squeeze(-1).tolist()
-            counts_list = counts.tolist()
-            offsets = counts.cumsum(0).tolist()
-            out_sorted = torch.empty_like(z_sorted)
-            for e in nz_experts:
-                end = offsets[e]
-                start = end - counts_list[e]
-                z_e = z_sorted[start:end]
-                gu = F.linear(z_e, self.w_gate_up[e].to(z_e.dtype))
-                g_e, u_e = gu.chunk(2, dim=-1)
-                h_e = F.silu(g_e) * u_e
-                out_sorted[start:end] = F.linear(h_e, self.w_down_exp[e].to(z_e.dtype))
-
-        weighted = out_sorted * sorted_w.to(out_sorted.dtype)
-        z_out = torch.zeros_like(z)
-        z_out.index_add_(0, sorted_tok.long(), weighted)
+            sorted_w = weights.reshape(-1, 1)[order]
+            z_sorted = z[sorted_tok].contiguous()
+            if hasattr(F, "grouped_mm") and z_sorted.is_cuda:
+                out_sorted = self._run_grouped_mm(z_sorted, counts)
+            else:
+                nz_experts = torch.nonzero(counts, as_tuple=False).squeeze(-1).tolist()
+                counts_list = counts.tolist()
+                offsets = counts.cumsum(0).tolist()
+                out_sorted = torch.empty_like(z_sorted)
+                for e in nz_experts:
+                    end = offsets[e]
+                    start = end - counts_list[e]
+                    z_e = z_sorted[start:end]
+                    gu = F.linear(z_e, self.w_gate_up[e].to(z_e.dtype))
+                    g_e, u_e = gu.chunk(2, dim=-1)
+                    h_e = F.silu(g_e) * u_e
+                    out_sorted[start:end] = F.linear(h_e, self.w_down_exp[e].to(z_e.dtype))
+            weighted = out_sorted * sorted_w.to(out_sorted.dtype)
+            z_out = torch.zeros_like(z)
+            z_out.index_add_(0, sorted_tok.long(), weighted)
 
         y_routed = self.w_up(z_out.view(b, seq_len, self.latent_dim))
         return y_shared + y_routed

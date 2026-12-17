@@ -301,3 +301,254 @@ class _TritonGroupedLinearFn(torch.autograd.Function):
 def triton_grouped_linear(x: torch.Tensor, w: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
     """Computes Y[e] = X[e] @ W[e]^T for each expert e in [0, E)."""
     return _TritonGroupedLinearFn.apply(x, w, offs)
+
+
+# ---------------------------------------------------------------------------
+# Fused Zero-Atomic MoE Permute, SwiGLU, and Weighted Unpermute Kernels
+# ---------------------------------------------------------------------------
+@triton.jit
+def _moe_permute_fwd_kernel(
+    z_ptr,
+    sorted_tok_ptr,
+    out_ptr,
+    M_exp,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if pid >= M_exp:
+        return
+    tok = tl.load(sorted_tok_ptr + pid)
+    offs_d = tl.arange(0, BLOCK_D)
+    mask_d = offs_d < D
+    vals = tl.load(z_ptr + tok * D + offs_d, mask=mask_d, other=0.0)
+    tl.store(out_ptr + pid * D + offs_d, vals, mask=mask_d)
+
+
+@triton.jit
+def _moe_permute_bwd_kernel(
+    dz_sorted_ptr,
+    inv_order_ptr,
+    dz_ptr,
+    M_tok,
+    TOP_K: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Zero-atomic backward for permute: dz[t] = sum_{k=0..K-1} dz_sorted[inv_order[t, k]]."""
+    t = tl.program_id(0)
+    if t >= M_tok:
+        return
+    offs_d = tl.arange(0, BLOCK_D)
+    mask_d = offs_d < D
+    acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    base_inv = inv_order_ptr + t * TOP_K
+    for k in tl.static_range(TOP_K):
+        slot = tl.load(base_inv + k)
+        v = tl.load(dz_sorted_ptr + slot * D + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+        acc += v
+    tl.store(dz_ptr + t * D + offs_d, acc.to(dz_ptr.dtype.element_ty), mask=mask_d)
+
+
+class _TritonMoEPermuteFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, z: torch.Tensor, sorted_tok: torch.Tensor, inv_order: torch.Tensor, top_k: int) -> torch.Tensor:
+        z = z.contiguous()
+        sorted_tok = sorted_tok.contiguous()
+        inv_order = inv_order.contiguous()
+        M_exp = sorted_tok.numel()
+        D = z.size(1)
+        BLOCK_D = triton.next_power_of_2(D)
+        out = torch.empty((M_exp, D), device=z.device, dtype=z.dtype)
+        if M_exp > 0:
+            _moe_permute_fwd_kernel[(M_exp,)](z, sorted_tok, out, M_exp, D=D, BLOCK_D=BLOCK_D, num_warps=4)
+        ctx.save_for_backward(inv_order)
+        ctx.M_tok = z.size(0)
+        ctx.top_k = top_k
+        return out
+
+    @staticmethod
+    def backward(ctx, dz_sorted: torch.Tensor):
+        (inv_order,) = ctx.saved_tensors
+        dz_sorted = dz_sorted.contiguous()
+        M_tok = ctx.M_tok
+        D = dz_sorted.size(1)
+        BLOCK_D = triton.next_power_of_2(D)
+        dz = torch.empty((M_tok, D), device=dz_sorted.device, dtype=dz_sorted.dtype)
+        if M_tok > 0:
+            _moe_permute_bwd_kernel[(M_tok,)](
+                dz_sorted, inv_order, dz, M_tok, TOP_K=ctx.top_k, D=D, BLOCK_D=BLOCK_D, num_warps=4
+            )
+        return dz, None, None, None
+
+
+def triton_moe_permute(z: torch.Tensor, sorted_tok: torch.Tensor, inv_order: torch.Tensor, top_k: int) -> torch.Tensor:
+    """Gathers z[sorted_tok] with zero-atomic Triton backward."""
+    return _TritonMoEPermuteFn.apply(z, sorted_tok, inv_order, top_k)
+
+
+@triton.jit
+def _swiglu_fwd_kernel(gu_ptr, out_ptr, M, H: tl.constexpr, BLOCK_H: tl.constexpr):
+    m = tl.program_id(0)
+    if m >= M:
+        return
+    offs_h = tl.arange(0, BLOCK_H)
+    mask_h = offs_h < H
+    base = gu_ptr + m * (2 * H)
+    g = tl.load(base + offs_h, mask=mask_h, other=0.0).to(tl.float32)
+    u = tl.load(base + H + offs_h, mask=mask_h, other=0.0).to(tl.float32)
+    sig = tl.sigmoid(g)
+    out = (g * sig) * u
+    tl.store(out_ptr + m * H + offs_h, out.to(out_ptr.dtype.element_ty), mask=mask_h)
+
+
+@triton.jit
+def _swiglu_bwd_kernel(dout_ptr, gu_ptr, dgu_ptr, M, H: tl.constexpr, BLOCK_H: tl.constexpr):
+    m = tl.program_id(0)
+    if m >= M:
+        return
+    offs_h = tl.arange(0, BLOCK_H)
+    mask_h = offs_h < H
+    base = gu_ptr + m * (2 * H)
+    dout = tl.load(dout_ptr + m * H + offs_h, mask=mask_h, other=0.0).to(tl.float32)
+    g = tl.load(base + offs_h, mask=mask_h, other=0.0).to(tl.float32)
+    u = tl.load(base + H + offs_h, mask=mask_h, other=0.0).to(tl.float32)
+    sig = tl.sigmoid(g)
+    silu_g = g * sig
+    dg = dout * u * sig * (1.0 + g * (1.0 - sig))
+    du = dout * silu_g
+    dgu_base = dgu_ptr + m * (2 * H)
+    tl.store(dgu_base + offs_h, dg.to(dgu_ptr.dtype.element_ty), mask=mask_h)
+    tl.store(dgu_base + H + offs_h, du.to(dgu_ptr.dtype.element_ty), mask=mask_h)
+
+
+class _TritonSwiGLUFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, gu: torch.Tensor) -> torch.Tensor:
+        gu = gu.contiguous()
+        M, two_H = gu.shape
+        H = two_H // 2
+        BLOCK_H = triton.next_power_of_2(H)
+        out = torch.empty((M, H), device=gu.device, dtype=gu.dtype)
+        if M > 0:
+            _swiglu_fwd_kernel[(M,)](gu, out, M, H=H, BLOCK_H=BLOCK_H, num_warps=4)
+        ctx.save_for_backward(gu)
+        return out
+
+    @staticmethod
+    def backward(ctx, dout: torch.Tensor):
+        (gu,) = ctx.saved_tensors
+        dout = dout.contiguous()
+        M, two_H = gu.shape
+        H = two_H // 2
+        BLOCK_H = triton.next_power_of_2(H)
+        dgu = torch.empty_like(gu)
+        if M > 0:
+            _swiglu_bwd_kernel[(M,)](dout, gu, dgu, M, H=H, BLOCK_H=BLOCK_H, num_warps=4)
+        return dgu
+
+
+def triton_swiglu(gu: torch.Tensor) -> torch.Tensor:
+    """Fused SwiGLU: silu(gu[:, :H]) * gu[:, H:] without chunk/contiguous copies."""
+    return _TritonSwiGLUFn.apply(gu)
+
+
+@triton.jit
+def _moe_weighted_unpermute_fwd_kernel(
+    out_sorted_ptr,
+    weights_ptr,
+    inv_order_ptr,
+    y_ptr,
+    M_tok,
+    TOP_K: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Zero-atomic weighted scatter-add: y[t] = sum_{k=0..K-1} out_sorted[inv_order[t, k]] * weights[t, k]."""
+    t = tl.program_id(0)
+    if t >= M_tok:
+        return
+    offs_d = tl.arange(0, BLOCK_D)
+    mask_d = offs_d < D
+    acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    base_inv = inv_order_ptr + t * TOP_K
+    base_w = weights_ptr + t * TOP_K
+    for k in tl.static_range(TOP_K):
+        slot = tl.load(base_inv + k)
+        wk = tl.load(base_w + k).to(tl.float32)
+        v = tl.load(out_sorted_ptr + slot * D + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+        acc += v * wk
+    tl.store(y_ptr + t * D + offs_d, acc.to(y_ptr.dtype.element_ty), mask=mask_d)
+
+
+@triton.jit
+def _moe_weighted_unpermute_bwd_kernel(
+    dy_ptr,
+    out_sorted_ptr,
+    weights_ptr,
+    inv_order_ptr,
+    dout_sorted_ptr,
+    dweights_ptr,
+    M_tok,
+    TOP_K: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Zero-atomic backward: dout_sorted[slot] = dy[t] * w[t,k], dweights[t,k] = dot(dy[t], out_sorted[slot])."""
+    t = tl.program_id(0)
+    if t >= M_tok:
+        return
+    offs_d = tl.arange(0, BLOCK_D)
+    mask_d = offs_d < D
+    dy = tl.load(dy_ptr + t * D + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+    base_inv = inv_order_ptr + t * TOP_K
+    base_w = weights_ptr + t * TOP_K
+    base_dw = dweights_ptr + t * TOP_K
+    for k in tl.static_range(TOP_K):
+        slot = tl.load(base_inv + k)
+        wk = tl.load(base_w + k).to(tl.float32)
+        tl.store(dout_sorted_ptr + slot * D + offs_d, (dy * wk).to(dout_sorted_ptr.dtype.element_ty), mask=mask_d)
+        o = tl.load(out_sorted_ptr + slot * D + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+        dwk = tl.sum(dy * o, axis=0)
+        tl.store(base_dw + k, dwk.to(dweights_ptr.dtype.element_ty))
+
+
+class _TritonMoEWeightedUnpermuteFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, out_sorted: torch.Tensor, weights: torch.Tensor, inv_order: torch.Tensor) -> torch.Tensor:
+        # out_sorted: [M_tok * K, D], weights: [M_tok, K], inv_order: [M_tok, K] int32
+        out_sorted = out_sorted.contiguous()
+        weights = weights.contiguous()
+        inv_order = inv_order.contiguous()
+        M_tok, top_k = weights.shape
+        D = out_sorted.size(1)
+        BLOCK_D = triton.next_power_of_2(D)
+        y = torch.empty((M_tok, D), device=out_sorted.device, dtype=out_sorted.dtype)
+        if M_tok > 0:
+            _moe_weighted_unpermute_fwd_kernel[(M_tok,)](
+                out_sorted, weights, inv_order, y, M_tok, TOP_K=top_k, D=D, BLOCK_D=BLOCK_D, num_warps=4
+            )
+        ctx.save_for_backward(out_sorted, weights, inv_order)
+        ctx.top_k = top_k
+        return y
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        out_sorted, weights, inv_order = ctx.saved_tensors
+        dy = dy.contiguous()
+        M_tok, top_k = weights.shape
+        D = dy.size(1)
+        BLOCK_D = triton.next_power_of_2(D)
+        dout_sorted = torch.empty_like(out_sorted)
+        dweights = torch.empty_like(weights)
+        if M_tok > 0:
+            _moe_weighted_unpermute_bwd_kernel[(M_tok,)](
+                dy, out_sorted, weights, inv_order, dout_sorted, dweights,
+                M_tok, TOP_K=top_k, D=D, BLOCK_D=BLOCK_D, num_warps=4
+            )
+        return dout_sorted, dweights, None
+
+
+def triton_moe_weighted_unpermute(out_sorted: torch.Tensor, weights: torch.Tensor, inv_order: torch.Tensor) -> torch.Tensor:
+    """Zero-atomic weighted MoE unpermute + reduction with fused backward."""
+    return _TritonMoEWeightedUnpermuteFn.apply(out_sorted, weights, inv_order)
