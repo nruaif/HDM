@@ -20,6 +20,11 @@ from torch.utils.checkpoint import checkpoint
 
 from .axial_rope import AxialRoPE, make_axial_pos
 
+try:
+    from .triton_grouped_gemm import triton_grouped_linear as _triton_grouped_linear
+except Exception:
+    _triton_grouped_linear = None
+
 
 @dataclass
 class LatentMoEConfig:
@@ -198,16 +203,20 @@ class LatentMoEFFN(nn.Module):
         sel_scores: torch.Tensor,
         topk_idx: torch.Tensor,
         t_scalar: torch.Tensor | None,
+        counts: torch.Tensor | None = None,
     ):
-        flat_idx = topk_idx.reshape(-1)
-        c = torch.bincount(flat_idx, minlength=self.num_routed_experts)
-        self.step_counts.add_(c)
+        n_exp = self.num_routed_experts
+        if counts is None:
+            flat_idx = topk_idx.reshape(-1).to(torch.int64)
+            counts = torch.zeros(n_exp, device=logits.device, dtype=torch.int64)
+            counts.scatter_add_(0, flat_idx, torch.ones_like(flat_idx))
+        self.step_counts.add_(counts)
 
         if self.use_logit_qb:
             # Exact per-token threshold tau_{t,-e} on a subsampled token slice for interval QB
             m_tot = logits.size(0) * logits.size(1)
-            log_2d = logits.reshape(m_tot, self.num_routed_experts)
-            sel_2d = sel_scores.reshape(m_tot, self.num_routed_experts)
+            log_2d = logits.reshape(m_tot, n_exp)
+            sel_2d = sel_scores.reshape(m_tot, n_exp)
             if m_tot > self.qb_subsample:
                 stride = max(1, m_tot // self.qb_subsample)
                 log_2d = log_2d[::stride][: self.qb_subsample]
@@ -221,7 +230,7 @@ class LatentMoEFFN(nn.Module):
             tau = torch.where(is_sel, tau_kp1, tau_k)
             margins = log_2d - tau  # [S, N]
 
-            q_uniform = float(k) / float(self.num_routed_experts)
+            q_uniform = float(k) / float(n_exp)
             q_min = max(1e-4, min(0.99, q_uniform * self.qb_low_mult))
             q_max = max(q_min, min(0.99, q_uniform * self.qb_high_mult))
 
@@ -239,18 +248,15 @@ class LatentMoEFFN(nn.Module):
         if t_scalar is not None:
             b_sz = logits.size(0)
             t_b = t_scalar.reshape(b_sz).float()
-            idx_b = topk_idx.reshape(b_sz, -1)
-            high_m = t_b >= 0.67
-            mid_m = (t_b >= 0.33) & (t_b < 0.67)
-            low_m = t_b < 0.33
-            if high_m.any():
-                self.bucket_counts[0].add_(torch.bincount(idx_b[high_m].reshape(-1), minlength=self.num_routed_experts))
-            if mid_m.any():
-                self.bucket_counts[1].add_(torch.bincount(idx_b[mid_m].reshape(-1), minlength=self.num_routed_experts))
-            if low_m.any():
-                self.bucket_counts[2].add_(torch.bincount(idx_b[low_m].reshape(-1), minlength=self.num_routed_experts))
+            idx_b = topk_idx.reshape(b_sz, -1).to(torch.int64)
+            # Single zero-sync scatter_add_ for all 3 timestep buckets (0=high, 1=mid, 2=low)
+            bucket_id = torch.where(t_b >= 0.67, 0, torch.where(t_b >= 0.33, 1, 2)).to(torch.int64)
+            flat_be = (bucket_id.unsqueeze(1) * n_exp + idx_b).reshape(-1)
+            flat_bc = torch.zeros(3 * n_exp, device=logits.device, dtype=torch.int64)
+            flat_bc.scatter_add_(0, flat_be, torch.ones_like(flat_be))
+            self.bucket_counts.add_(flat_bc.view(3, n_exp))
 
-    def route(self, h: torch.Tensor, t_scalar: torch.Tensor | None = None):
+    def route(self, h: torch.Tensor, t_scalar: torch.Tensor | None = None, record_stats: bool = True):
         logits = F.linear(h.float(), self.router_weight.float())  # [B, T, N]
         scores = torch.sigmoid(logits)
         if self.use_logit_qb:
@@ -261,15 +267,20 @@ class LatentMoEFFN(nn.Module):
         weights = scores.gather(-1, topk_idx)
         weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-6)
 
-        if self.training:
+        if self.training and record_stats:
             self._record_routing_stats(logits, sel_scores, topk_idx, t_scalar)
-        return topk_idx, weights.to(h.dtype), logits
+        return topk_idx, weights.to(h.dtype), logits, sel_scores
 
     @torch.compiler.disable
     def _run_grouped_mm(self, z_sorted: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
         offs = counts.cumsum(0, dtype=torch.int32)
         w1 = self.w_gate_up if self.w_gate_up.dtype == z_sorted.dtype else self.w_gate_up.to(z_sorted.dtype)
         w2 = self.w_down_exp if self.w_down_exp.dtype == z_sorted.dtype else self.w_down_exp.to(z_sorted.dtype)
+        if _triton_grouped_linear is not None and z_sorted.is_cuda:
+            gu = _triton_grouped_linear(z_sorted, w1, offs)
+            g_e, u_e = gu.chunk(2, dim=-1)
+            h_e = (F.silu(g_e) * u_e).contiguous()
+            return _triton_grouped_linear(h_e, w2, offs)
         gu = F.grouped_mm(z_sorted, w1.transpose(-1, -2), offs=offs)
         g_e, u_e = gu.chunk(2, dim=-1)
         h_e = (F.silu(g_e) * u_e).contiguous()
@@ -279,10 +290,10 @@ class LatentMoEFFN(nn.Module):
         b, seq_len, _ = h.shape
         y_shared = self._compute_shared(h)
 
-        topk_idx, weights, _ = self.route(h, t_scalar=t_scalar)  # [B, T, K]
+        topk_idx, weights, logits, sel_scores = self.route(h, t_scalar=t_scalar, record_stats=False)  # [B, T, K]
         z = self.w_down(h).reshape(b * seq_len, self.latent_dim)  # [M, ell]
 
-        # Token-sorted expert dispatch (int32 indices halve radix-sort bandwidth)
+        # Token-sorted expert dispatch (int32 indices halve radix-sort bandwidth; zero-sync scatter_add_ counts)
         flat_exp = topk_idx.reshape(-1).to(torch.int32)  # [M * K]
         flat_tok = (
             torch.arange(b * seq_len, device=h.device, dtype=torch.int32)
@@ -297,7 +308,11 @@ class LatentMoEFFN(nn.Module):
         sorted_tok = flat_tok[order]
         sorted_w = flat_w[order]
 
-        counts = torch.bincount(sorted_exp, minlength=self.num_routed_experts)
+        flat_exp_i64 = topk_idx.reshape(-1).to(torch.int64)
+        counts = torch.zeros(self.num_routed_experts, device=h.device, dtype=torch.int64)
+        counts.scatter_add_(0, flat_exp_i64, torch.ones_like(flat_exp_i64))
+        if self.training:
+            self._record_routing_stats(logits, sel_scores, topk_idx, t_scalar, counts=counts)
         z_sorted = z[sorted_tok].contiguous()
 
         if hasattr(F, "grouped_mm") and z_sorted.is_cuda:
