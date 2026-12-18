@@ -56,6 +56,8 @@ class LatentMoEConfig:
     qb_high_mult: float = 1.6
     qb_alpha: float = 0.1
     qb_subsample: int = 2048
+    fp8_moe: bool = False
+    edm2_mp: bool = False
 
     @property
     def head_dim(self) -> int:
@@ -178,6 +180,8 @@ class LatentMoEFFN(nn.Module):
         self.qb_high_mult = float(cfg.qb_high_mult)
         self.qb_alpha = float(cfg.qb_alpha)
         self.qb_subsample = int(cfg.qb_subsample)
+        self.fp8_moe = bool(cfg.fp8_moe)
+        self.edm2_mp = bool(cfg.edm2_mp)
 
         # Shared expert in full dim d
         self.shared_gate_up = nn.Linear(d, 2 * ms, bias=False)
@@ -201,7 +205,8 @@ class LatentMoEFFN(nn.Module):
 
     def _compute_shared(self, h: torch.Tensor) -> torch.Tensor:
         g, u = self.shared_gate_up(h).chunk(2, dim=-1)
-        return self.shared_down(F.silu(g) * u)
+        act = F.silu(g) * (1.0 / 0.596) if self.edm2_mp else F.silu(g)
+        return self.shared_down(act * u)
 
     @torch.compiler.disable
     @torch.no_grad()
@@ -297,9 +302,9 @@ class LatentMoEFFN(nn.Module):
         offs = counts.cumsum(0, dtype=torch.int32)
         w1 = self.w_gate_up if self.w_gate_up.dtype == z_sorted.dtype else self.w_gate_up.to(z_sorted.dtype)
         w2 = self.w_down_exp if self.w_down_exp.dtype == z_sorted.dtype else self.w_down_exp.to(z_sorted.dtype)
-        gu = _triton_grouped_linear(z_sorted, w1, offs)
-        h_e = _triton_swiglu(gu)
-        out_sorted = _triton_grouped_linear(h_e, w2, offs)
+        gu = _triton_grouped_linear(z_sorted, w1, offs, use_fp8=self.fp8_moe)
+        h_e = _triton_swiglu(gu, mp_silu=self.edm2_mp)
+        out_sorted = _triton_grouped_linear(h_e, w2, offs, use_fp8=self.fp8_moe)
         return _triton_moe_weighted_unpermute(out_sorted, weights_2d.to(out_sorted.dtype), inv_order_2d)
 
     @torch.compiler.disable
@@ -376,6 +381,7 @@ class LatentMoEDiTBlock(nn.Module):
 
         self.attn = JointAttention(d, cfg.num_heads)
         self.moe = LatentMoEFFN(cfg)
+        self.edm2_mp = bool(cfg.edm2_mp)
 
     def forward(
         self,
@@ -388,13 +394,30 @@ class LatentMoEDiTBlock(nn.Module):
         # Modulations in FP32 for stability
         mod = global_mod.float() + self.scale_shift_table.float()
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = mod.unbind(dim=1)
+        d = h.size(-1)
 
-        h_norm1 = F.rms_norm(h.float(), (h.size(-1),), eps=1e-6)
+        if self.edm2_mp:
+            h_norm1 = F.rms_norm(h.float(), (d,), eps=1e-6)
+            h_attn_in = (h_norm1 * (1.0 + torch.tanh(scale_msa)[:, None, :]) + torch.tanh(shift_msa)[:, None, :]).to(h.dtype)
+            attn_out = self.attn(h_attn_in, pos_map=pos_map, t_txt=t_txt)
+            attn_norm = F.rms_norm(attn_out.float(), (d,), eps=1e-6)
+            t_msa = torch.sigmoid(gate_msa - 2.0)[:, None, :]
+            h = (((1.0 - t_msa) * h.float() + t_msa * attn_norm) * torch.rsqrt((1.0 - t_msa).square() + t_msa.square() + 1e-8)).to(h.dtype)
+
+            h_norm2 = F.rms_norm(h.float(), (d,), eps=1e-6)
+            h_mlp_in = (h_norm2 * (1.0 + torch.tanh(scale_mlp)[:, None, :]) + torch.tanh(shift_mlp)[:, None, :]).to(h.dtype)
+            mlp_out = self.moe(h_mlp_in, t_scalar=t_scalar)
+            mlp_norm = F.rms_norm(mlp_out.float(), (d,), eps=1e-6)
+            t_mlp = torch.sigmoid(gate_mlp - 2.0)[:, None, :]
+            h = (((1.0 - t_mlp) * h.float() + t_mlp * mlp_norm) * torch.rsqrt((1.0 - t_mlp).square() + t_mlp.square() + 1e-8)).to(h.dtype)
+            return h
+
+        h_norm1 = F.rms_norm(h.float(), (d,), eps=1e-6)
         h_attn_in = (h_norm1 * (1.0 + scale_msa[:, None, :]) + shift_msa[:, None, :]).to(h.dtype)
         attn_out = self.attn(h_attn_in, pos_map=pos_map, t_txt=t_txt)
         h = (h.float() + gate_msa[:, None, :] * attn_out.float()).to(h.dtype)
 
-        h_norm2 = F.rms_norm(h.float(), (h.size(-1),), eps=1e-6)
+        h_norm2 = F.rms_norm(h.float(), (d,), eps=1e-6)
         h_mlp_in = (h_norm2 * (1.0 + scale_mlp[:, None, :]) + shift_mlp[:, None, :]).to(h.dtype)
         mlp_out = self.moe(h_mlp_in, t_scalar=t_scalar)
         h = (h.float() + gate_mlp[:, None, :] * mlp_out.float()).to(h.dtype)
@@ -488,6 +511,10 @@ class LatentMoEHDM(nn.Module):
             pos_map = pos_map.to(device=x.device, dtype=vis_tok.dtype)
 
         txt_tok = self.text_proj(ctx.to(dtype=vis_tok.dtype))
+        if self.cfg.edm2_mp:
+            d = vis_tok.size(-1)
+            vis_tok = F.rms_norm(vis_tok.float(), (d,), eps=1e-6).to(vis_tok.dtype)
+            txt_tok = F.rms_norm(txt_tok.float(), (d,), eps=1e-6).to(vis_tok.dtype)
         t_txt = txt_tok.size(1)
         n_vis = vis_tok.size(1)
         h = torch.cat([txt_tok, vis_tok], dim=1)
@@ -533,6 +560,24 @@ class LatentMoEHDM(nn.Module):
 
         vis_out = h[:, t_txt:, :]
         return self._unpatchify(vis_out, gh, gw)
+
+    @torch.no_grad()
+    def normalize_edm2_weights(self):
+        """EDM2 forced weight normalization: project hidden linear & routed expert rows to unit L2 norm."""
+        for blk in self.blocks:
+            orig = getattr(blk, "_orig_mod", blk)
+            for p in (
+                orig.attn.qkv.weight,
+                orig.attn.proj.weight,
+                orig.moe.shared_gate_up.weight,
+                orig.moe.shared_down.weight,
+                orig.moe.w_down.weight,
+                orig.moe.w_up.weight,
+                orig.moe.w_gate_up,
+                orig.moe.w_down_exp,
+            ):
+                norm = p.data.float().norm(dim=-1, keepdim=True).clamp_min(1e-8)
+                p.data.copy_((p.data.float() / norm).to(p.dtype))
 
     @torch.no_grad()
     def reset_expert_biases(self):

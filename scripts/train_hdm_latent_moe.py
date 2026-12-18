@@ -91,6 +91,8 @@ def parse_args():
     p.add_argument("--tread_start", type=int, default=2)
     p.add_argument("--tread_end", type=int, default=22)
     p.add_argument("--top_k", type=int, default=6, help="Number of active routed experts per token")
+    p.add_argument("--fp8_moe", action="store_true", help="Use dynamic per-tensor FP8 Triton Grouped GEMM for routed experts")
+    p.add_argument("--edm2_mp", action="store_true", help="EDM2 magnitude-preserving mode: input/post RMSNorm, mp_sum residuals, mp_silu, and forced weight norm")
     p.add_argument("--cfg_drop_prob", type=float, default=0.1)
     p.add_argument("--tag_dropout", type=float, default=0.1)
     p.add_argument("--ema_decay", type=float, default=0.9999)
@@ -220,11 +222,12 @@ def build_hybrid_muon_adamw(model: LatentMoEHDM, args):
             expert_3d.append(p)
         elif p.ndim == 2 and not any(k in name for k in ("out_proj", "adaln_single", "rope")):
             muon_2d.append(p)
-        elif p.ndim < 2 or "norm" in name or "scale_shift_table" in name or "rope" in name:
+        elif p.ndim < 2 or "norm" in name or "rope" in name or ("scale_shift_table" in name and not getattr(args, "edm2_mp", False)):
             adamw_nodecay.append(p)
         else:
             adamw_decay.append(p)
 
+    muon_wd = 0.0 if getattr(args, "edm2_mp", False) else args.muon_wd
     optimizers = []
 
     # 1. PyTorch built-in Muon (or BatchedExpertMuon fallback if torch.optim.Muon is absent)
@@ -232,20 +235,20 @@ def build_hybrid_muon_adamw(model: LatentMoEHDM, args):
         opt_muon_2d = torch.optim.Muon(
             muon_2d,
             lr=args.muon_lr,
-            weight_decay=args.muon_wd,
+            weight_decay=muon_wd,
             momentum=0.95,
             nesterov=True,
             adjust_lr_fn="match_rms_adamw",
         )
     else:
         opt_muon_2d = BatchedExpertMuon(
-            muon_2d, lr=args.muon_lr, momentum=0.95, weight_decay=args.muon_wd
+            muon_2d, lr=args.muon_lr, momentum=0.95, weight_decay=muon_wd
         )
     optimizers.append(("muon2d", opt_muon_2d, args.muon_lr))
 
     # 2. Batched 3D Expert Muon
     exp_lr = args.muon_lr * args.expert_lr_mult
-    opt_exp_3d = BatchedExpertMuon(expert_3d, lr=exp_lr, momentum=0.95, weight_decay=args.muon_wd)
+    opt_exp_3d = BatchedExpertMuon(expert_3d, lr=exp_lr, momentum=0.95, weight_decay=muon_wd)
     optimizers.append(("muon3d", opt_exp_3d, exp_lr))
 
     # 3. AdamW for 1D, AdaLN-Single, out_proj, RoPE, and FP32 router
@@ -582,6 +585,8 @@ def main():
         qb_low_mult=args.qb_low_mult,
         qb_high_mult=args.qb_high_mult,
         qb_alpha=args.qb_alpha,
+        fp8_moe=args.fp8_moe,
+        edm2_mp=args.edm2_mp,
     )
     raw_model = LatentMoEHDM(cfg).to(device)
     raw_model.set_grad_ckpt(args.grad_ckpt)
@@ -604,6 +609,10 @@ def main():
     # Store 2.72B routed expert weights natively in BF16 (zero forward casts for F.grouped_mm, saves ~11GB VRAM)
     if device.type == "cuda":
         raw_model.cast_experts_dtype(amp_dtype)
+    if args.edm2_mp:
+        raw_model.normalize_edm2_weights()
+        if rank == 0:
+            print("[edm2] Enabled magnitude-preserving mode (input/post RMSNorm, mp_sum, mp_silu, forced weight norm, muon_wd=0)", flush=True)
 
     if args.compile and device.type == "cuda":
         global _zeropower_via_newtonschulz5
@@ -691,6 +700,8 @@ def main():
         gn = float(torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm).item())
         for _, opt, _ in opts:
             opt.step()
+        if args.edm2_mp:
+            raw_model.normalize_edm2_weights()
 
         # Aux-loss-free expert_bias update (decay gamma to 0 during final 10% of training)
         gamma = args.bias_gamma if step < int(0.9 * args.steps) else args.bias_gamma * max(0.0, 1.0 - (step - 0.9 * args.steps) / (0.1 * args.steps))
