@@ -58,6 +58,7 @@ class LatentMoEConfig:
     qb_subsample: int = 2048
     fp8_moe: bool = False
     edm2_mp: bool = False
+    patch_forcing: bool = False
 
     @property
     def head_dim(self) -> int:
@@ -109,7 +110,17 @@ class AdaLNSingle(nn.Module):
         nn.init.zeros_(self.global_mod.bias)
 
     def forward(self, t: torch.Tensor, addon_info: torch.Tensor | None = None) -> torch.Tensor:
-        # Output in FP32: [B, 6, d]
+        # Supports 1D uniform t [B] -> [B, 6, d] or 2D per-token t [B, S] -> [B, S, 6, d]
+        if t.ndim == 2:
+            b, s = t.shape
+            t_emb = self.time_embed(t.float()).view(b, s, -1)
+            if self.addon_proj is not None and addon_info is not None:
+                if addon_info.ndim == 1:
+                    addon_info = addon_info[:, None]
+                t_emb = t_emb + self.addon_proj(addon_info.float())[:, None, :]
+            mod = self.global_mod(F.silu(t_emb))
+            return mod.view(b, s, 6, -1)
+
         t_emb = self.time_embed(t.float())
         if self.addon_proj is not None and addon_info is not None:
             if addon_info.ndim == 1:
@@ -391,36 +402,42 @@ class LatentMoEDiTBlock(nn.Module):
         t_txt: int,
         t_scalar: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        # Modulations in FP32 for stability
-        mod = global_mod.float() + self.scale_shift_table.float()
-        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = mod.unbind(dim=1)
+        # Modulations in FP32 for stability; supports [B, 6, d] (uniform t) and [B, T, 6, d] (Patch Forcing)
+        if global_mod.ndim == 4:
+            mod = global_mod.float() + self.scale_shift_table.float().unsqueeze(1)
+            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = mod.unbind(dim=2)
+        else:
+            mod = global_mod.float() + self.scale_shift_table.float()
+            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
+                x.unsqueeze(1) for x in mod.unbind(dim=1)
+            )
         d = h.size(-1)
 
         if self.edm2_mp:
             h_norm1 = F.rms_norm(h.float(), (d,), eps=1e-6)
-            h_attn_in = (h_norm1 * (1.0 + torch.tanh(scale_msa)[:, None, :]) + torch.tanh(shift_msa)[:, None, :]).to(h.dtype)
+            h_attn_in = (h_norm1 * (1.0 + torch.tanh(scale_msa)) + torch.tanh(shift_msa)).to(h.dtype)
             attn_out = self.attn(h_attn_in, pos_map=pos_map, t_txt=t_txt)
             attn_norm = F.rms_norm(attn_out.float(), (d,), eps=1e-6)
-            t_msa = torch.sigmoid(gate_msa - 2.0)[:, None, :]
+            t_msa = torch.sigmoid(gate_msa - 2.0)
             h = (((1.0 - t_msa) * h.float() + t_msa * attn_norm) * torch.rsqrt((1.0 - t_msa).square() + t_msa.square() + 1e-8)).to(h.dtype)
 
             h_norm2 = F.rms_norm(h.float(), (d,), eps=1e-6)
-            h_mlp_in = (h_norm2 * (1.0 + torch.tanh(scale_mlp)[:, None, :]) + torch.tanh(shift_mlp)[:, None, :]).to(h.dtype)
+            h_mlp_in = (h_norm2 * (1.0 + torch.tanh(scale_mlp)) + torch.tanh(shift_mlp)).to(h.dtype)
             mlp_out = self.moe(h_mlp_in, t_scalar=t_scalar)
             mlp_norm = F.rms_norm(mlp_out.float(), (d,), eps=1e-6)
-            t_mlp = torch.sigmoid(gate_mlp - 2.0)[:, None, :]
+            t_mlp = torch.sigmoid(gate_mlp - 2.0)
             h = (((1.0 - t_mlp) * h.float() + t_mlp * mlp_norm) * torch.rsqrt((1.0 - t_mlp).square() + t_mlp.square() + 1e-8)).to(h.dtype)
             return h
 
         h_norm1 = F.rms_norm(h.float(), (d,), eps=1e-6)
-        h_attn_in = (h_norm1 * (1.0 + scale_msa[:, None, :]) + shift_msa[:, None, :]).to(h.dtype)
+        h_attn_in = (h_norm1 * (1.0 + scale_msa) + shift_msa).to(h.dtype)
         attn_out = self.attn(h_attn_in, pos_map=pos_map, t_txt=t_txt)
-        h = (h.float() + gate_msa[:, None, :] * attn_out.float()).to(h.dtype)
+        h = (h.float() + gate_msa * attn_out.float()).to(h.dtype)
 
         h_norm2 = F.rms_norm(h.float(), (d,), eps=1e-6)
-        h_mlp_in = (h_norm2 * (1.0 + scale_mlp[:, None, :]) + shift_mlp[:, None, :]).to(h.dtype)
+        h_mlp_in = (h_norm2 * (1.0 + scale_mlp) + shift_mlp).to(h.dtype)
         mlp_out = self.moe(h_mlp_in, t_scalar=t_scalar)
-        h = (h.float() + gate_mlp[:, None, :] * mlp_out.float()).to(h.dtype)
+        h = (h.float() + gate_mlp * mlp_out.float()).to(h.dtype)
         return h
 
 
@@ -445,6 +462,12 @@ class LatentMoEHDM(nn.Module):
         self.out_proj = nn.Linear(d, cfg.patch_in_dim)
         nn.init.zeros_(self.out_proj.weight)
         nn.init.zeros_(self.out_proj.bias)
+
+        # Patch Forcing uncertainty head (predicts per-patch log-variance; zero-init for zero-shock hot-switch)
+        self.unc_head = nn.Linear(d, 1) if cfg.patch_forcing else None
+        if self.unc_head is not None:
+            nn.init.zeros_(self.unc_head.weight)
+            nn.init.zeros_(self.unc_head.bias)
 
         self.grad_ckpt = False
 
@@ -485,14 +508,22 @@ class LatentMoEHDM(nn.Module):
             tokens = x.view(b, c, gh, p, gw, p).permute(0, 2, 4, 1, 3, 5).reshape(b, gh * gw, c * p * p)
         return self.in_proj(tokens), gh, gw
 
-    def _unpatchify(self, tokens: torch.Tensor, gh: int, gw: int) -> torch.Tensor:
+    def _unpatchify(self, tokens: torch.Tensor, gh: int, gw: int, return_unc: bool = False):
         b = tokens.size(0)
         p = self.cfg.patch_size
         c = self.cfg.vae_channels
-        out = self.out_proj(F.rms_norm(tokens.float(), (tokens.size(-1),), eps=1e-6).to(tokens.dtype))
+        tok_norm = F.rms_norm(tokens.float(), (tokens.size(-1),), eps=1e-6).to(tokens.dtype)
+        out = self.out_proj(tok_norm)
         if p == 1:
-            return out.transpose(1, 2).reshape(b, c, gh, gw)
-        return out.view(b, gh, gw, c, p, p).permute(0, 3, 1, 4, 2, 5).reshape(b, c, gh * p, gw * p)
+            v_pred = out.transpose(1, 2).reshape(b, c, gh, gw)
+        else:
+            v_pred = out.view(b, gh, gw, c, p, p).permute(0, 3, 1, 4, 2, 5).reshape(b, c, gh * p, gw * p)
+        if return_unc:
+            if self.unc_head is None:
+                raise RuntimeError("return_unc=True requires cfg.patch_forcing=True")
+            logvar = self.unc_head(tok_norm).transpose(1, 2).reshape(b, 1, gh, gw)
+            return v_pred, logvar
+        return v_pred
 
     def forward(
         self,
@@ -502,7 +533,8 @@ class LatentMoEHDM(nn.Module):
         pos_map: torch.Tensor | None = None,
         addon_info: torch.Tensor | None = None,
         tread_rate: float | None = None,
-    ) -> torch.Tensor:
+        return_unc: bool = False,
+    ):
         b = x.size(0)
         vis_tok, gh, gw = self._patchify(x)
         if pos_map is None:
@@ -518,7 +550,18 @@ class LatentMoEHDM(nn.Module):
         t_txt = txt_tok.size(1)
         n_vis = vis_tok.size(1)
         h = torch.cat([txt_tok, vis_tok], dim=1)
-        global_mod = self.adaln_single(t, addon_info=addon_info)
+
+        if t.ndim >= 2 and t.numel() == b * n_vis:
+            t_vis = t.reshape(b, n_vis)
+            t_scalar = t_vis.mean(dim=1)
+            # Compute AdaLN once for [summary_txt_t, t_vis] then expand summary across t_txt tokens
+            mod_1_vis = self.adaln_single(torch.cat([t_scalar[:, None], t_vis], dim=1), addon_info=addon_info)
+            mod_txt = mod_1_vis[:, :1].expand(b, t_txt, 6, -1)
+            mod_vis = mod_1_vis[:, 1:]
+            global_mod = torch.cat([mod_txt, mod_vis], dim=1)  # [B, T_txt + N_vis, 6, d]
+        else:
+            t_scalar = t.reshape(b)
+            global_mod = self.adaln_single(t_scalar, addon_info=addon_info)  # [B, 6, d]
 
         rate = self.cfg.tread_rate if tread_rate is None else float(tread_rate)
         do_tread = (
@@ -530,6 +573,7 @@ class LatentMoEHDM(nn.Module):
         keep_idx = None
         drop_idx = None
         cur_pos = pos_map
+        cur_mod = global_mod
 
         for i, blk in enumerate(self.blocks):
             if do_tread and i == self.cfg.tread_start:
@@ -543,11 +587,17 @@ class LatentMoEHDM(nn.Module):
                 dropped_vis = torch.gather(h_vis, 1, drop_idx.unsqueeze(-1).expand(-1, -1, d))
                 cur_pos = torch.gather(pos_map, 1, keep_idx.unsqueeze(-1).expand(-1, -1, pos_map.size(-1)))
                 h = torch.cat([h_txt, h_vis_keep], dim=1)
+                if global_mod.ndim == 4:
+                    mod_txt_s, mod_vis_s = global_mod[:, :t_txt], global_mod[:, t_txt:]
+                    mod_vis_keep = torch.gather(
+                        mod_vis_s, 1, keep_idx[:, :, None, None].expand(-1, -1, 6, d)
+                    )
+                    cur_mod = torch.cat([mod_txt_s, mod_vis_keep], dim=1)
 
             if self.grad_ckpt and self.training:
-                h = checkpoint(blk, h, global_mod, cur_pos, t_txt, t, use_reentrant=False)
+                h = checkpoint(blk, h, cur_mod, cur_pos, t_txt, t_scalar, use_reentrant=False)
             else:
-                h = blk(h, global_mod, cur_pos, t_txt, t_scalar=t)
+                h = blk(h, cur_mod, cur_pos, t_txt, t_scalar=t_scalar)
 
             if do_tread and i == self.cfg.tread_end - 1:
                 h_txt_out, h_vis_out = h[:, :t_txt, :], h[:, t_txt:, :]
@@ -557,9 +607,10 @@ class LatentMoEHDM(nn.Module):
                 vis_full.scatter_(1, drop_idx.unsqueeze(-1).expand(-1, -1, d), dropped_vis.to(h.dtype))
                 h = torch.cat([h_txt_out, vis_full], dim=1)
                 cur_pos = pos_map
+                cur_mod = global_mod
 
         vis_out = h[:, t_txt:, :]
-        return self._unpatchify(vis_out, gh, gw)
+        return self._unpatchify(vis_out, gh, gw, return_unc=return_unc)
 
     @torch.no_grad()
     def normalize_edm2_weights(self):
