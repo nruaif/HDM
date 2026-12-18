@@ -79,6 +79,7 @@ def parse_args():
     p.add_argument("--lr_schedule", type=str, default="cosine", choices=["cosine", "constant"])
     p.add_argument("--min_lr_ratio", type=float, default=0.1)
     p.add_argument("--timestep_schedule", type=str, default="logit_normal", choices=["logit_normal", "moss"])
+    p.add_argument("--moss_phase", type=int, default=0, choices=[0, 1, 2, 3, 4], help="0=auto by step fraction, 1-4=pin to MOSS Table 6 interval")
     p.add_argument("--val_shift", type=float, default=1.0, help="Inference Euler timestep shift (3.0 for MOSS-Image)")
     p.add_argument("--max_grad_norm", type=float, default=1.0)
     p.add_argument("--bias_gamma", type=float, default=1e-3, help="Aux-loss-free expert_bias update rate")
@@ -92,12 +93,7 @@ def parse_args():
     p.add_argument("--tread_end", type=int, default=22)
     p.add_argument("--top_k", type=int, default=6, help="Number of active routed experts per token")
     p.add_argument("--fp8_moe", action="store_true", help="Use dynamic per-tensor FP8 Triton Grouped GEMM for routed experts")
-    p.add_argument("--edm2_mp", action="store_true", help="EDM2 magnitude-preserving mode: input/post RMSNorm, mp_sum, mp_silu, and forced weight norm")
-    p.add_argument("--patch_forcing", action="store_true", help="Enable Patch Forcing (arXiv:2604.19141): per-patch LTG timesteps + uncertainty head")
-    p.add_argument("--pf_std", type=float, default=0.15, help="Target LTG per-patch timestep spread std (0.0 = uniform Flow Matching)")
-    p.add_argument("--pf_std_warmup_steps", type=int, default=3000, help="Linear warmup steps from 0 -> pf_std starting from start_step")
-    p.add_argument("--pf_unc_weight", type=float, default=0.01, help="Stop-grad Gaussian NLL loss weight for patch uncertainty head")
-    p.add_argument("--pf_val_sampler", type=str, default="dual_loop", choices=["euler", "dual_loop"], help="Validation sampler when --patch_forcing is enabled")
+    p.add_argument("--edm2_mp", action="store_true", help="EDM2 magnitude-preserving mode: input/post RMSNorm, mp_sum residuals, mp_silu, and forced weight norm")
     p.add_argument("--cfg_drop_prob", type=float, default=0.1)
     p.add_argument("--tag_dropout", type=float, default=0.1)
     p.add_argument("--ema_decay", type=float, default=0.9999)
@@ -225,7 +221,7 @@ def build_hybrid_muon_adamw(model: LatentMoEHDM, args):
             router_params.append(p)
         elif p.ndim == 3 and ("w_gate_up" in name or "w_down_exp" in name):
             expert_3d.append(p)
-        elif p.ndim == 2 and not any(k in name for k in ("out_proj", "unc_head", "adaln_single", "rope")):
+        elif p.ndim == 2 and not any(k in name for k in ("out_proj", "adaln_single", "rope")):
             muon_2d.append(p)
         elif p.ndim < 2 or "norm" in name or "rope" in name or ("scale_shift_table" in name and not getattr(args, "edm2_mp", False)):
             adamw_nodecay.append(p)
@@ -397,14 +393,11 @@ def run_validation(raw_model: LatentMoEHDM, ema_sd, te, tokenizer, val_prompts, 
         backup_sd = {k: v.detach().cpu().clone() for k, v in raw_model.state_dict().items()}
         raw_model.load_state_dict({k: v.to(device=device) for k, v in ema_sd.items()}, strict=False)
 
-    use_dual_loop = bool(getattr(args, "patch_forcing", False)) and getattr(args, "pf_val_sampler", "euler") == "dual_loop"
-    sampler_label = "Dual-Loop" if use_dual_loop else "Euler"
-    print(f"[val] Step {step}: generating {len(val_prompts)} images ({args.val_steps} {sampler_label} steps, CFG={args.val_cfg})...", flush=True)
+    print(f"[val] Step {step}: generating {len(val_prompts)} images ({args.val_steps} Euler steps, CFG={args.val_cfg})...", flush=True)
     t0 = time.time()
     n = len(val_prompts)
     ctx_both = encode_hdm_text(tokenizer, te, val_prompts + [VAL_NEG_PROMPT] * n, device, amp_dtype, args.max_txt_len, ctx_dim)
     lh = lw = args.crop_lat_size
-    n_vis = lh * lw
     pos_map = make_axial_pos(lh, lw, dtype=amp_dtype, device=device).unsqueeze(0).expand(n, -1, -1)
     log_ar = torch.zeros((n, 1), device=device, dtype=torch.float32)
 
@@ -416,57 +409,20 @@ def run_validation(raw_model: LatentMoEHDM, ema_sd, te, tokenizer, val_prompts, 
         sigmas = (s_val * u_grid) / (1.0 + (s_val - 1.0) * u_grid)
     else:
         sigmas = u_grid
-
-    if use_dual_loop:
-        # Dual-Loop adaptive sampling (arXiv:2604.19141 Algorithm S1, flipped to t=1 noise -> t=0 clean):
-        # Partition NFE into M outer rounds of S sub-steps; easy (low logvar) patches advance to t_lo first
-        # so hard patches see cleaner spatial context on subsequent sub-steps. Same total NFE = args.val_steps.
-        sub_steps = 4 if (args.val_steps % 4 == 0 and args.val_steps >= 8) else 2
-        n_rounds = max(1, args.val_steps // sub_steps)
-        round_u = torch.linspace(1.0, 0.0, n_rounds + 1, device=device, dtype=torch.float32)
-        round_sigmas = (s_val * round_u) / (1.0 + (s_val - 1.0) * round_u) if s_val != 1.0 else round_u
-        t_cur = torch.ones((n, 1, lh, lw), device=device, dtype=torch.float32)
-        for r in range(n_rounds):
-            t_hi = float(round_sigmas[r].item())
-            t_lo = float(round_sigmas[r + 1].item())
-            dt_round = t_hi - t_lo
-            bin_assign = None
-            for s in range(sub_steps):
-                t_in = t_cur.view(n, n_vis).repeat(2, 1)
-                with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
-                    v_both, lv_both = raw_model(
-                        z.to(amp_dtype).repeat(2, 1, 1, 1),
-                        t_in,
-                        ctx=ctx_both,
-                        pos_map=pos_map.repeat(2, 1, 1),
-                        addon_info=log_ar.repeat(2, 1),
-                        return_unc=True,
-                    )
-                v_pos, v_neg = v_both.float().chunk(2, dim=0)
-                v_cfg = v_neg + args.val_cfg * (v_pos - v_neg)
-                if bin_assign is None:
-                    # Rank patches per image by conditional uncertainty (ascending: easiest first)
-                    lv_pos = lv_both.float().chunk(2, dim=0)[0].view(n, n_vis)
-                    ranks = lv_pos.argsort(dim=1).argsort(dim=1)  # 0 .. n_vis-1
-                    bin_assign = torch.clamp((ranks * sub_steps) // n_vis, 0, sub_steps - 1).view(n, 1, lh, lw)
-                active_mask = (bin_assign == s).to(z.dtype)
-                z = z - active_mask * (dt_round * v_cfg)
-                t_cur = torch.where(bin_assign == s, torch.full_like(t_cur, t_lo), t_cur)
-    else:
-        for i in range(args.val_steps):
-            t_val = float(sigmas[i].item())
-            dt = float((sigmas[i] - sigmas[i + 1]).item())
-            t_vec = torch.full((2 * n,), t_val, device=device, dtype=torch.float32)
-            with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
-                v_both = raw_model(
-                    z.to(amp_dtype).repeat(2, 1, 1, 1),
-                    t_vec,
-                    ctx=ctx_both,
-                    pos_map=pos_map.repeat(2, 1, 1),
-                    addon_info=log_ar.repeat(2, 1),
-                ).float()
-            v_pos, v_neg = v_both.chunk(2, dim=0)
-            z = z - dt * (v_neg + args.val_cfg * (v_pos - v_neg))
+    for i in range(args.val_steps):
+        t_val = float(sigmas[i].item())
+        dt = float((sigmas[i] - sigmas[i + 1]).item())
+        t_vec = torch.full((2 * n,), t_val, device=device, dtype=torch.float32)
+        with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+            v_both = raw_model(
+                z.to(amp_dtype).repeat(2, 1, 1, 1),
+                t_vec,
+                ctx=ctx_both,
+                pos_map=pos_map.repeat(2, 1, 1),
+                addon_info=log_ar.repeat(2, 1),
+            ).float()
+        v_pos, v_neg = v_both.chunk(2, dim=0)
+        z = z - dt * (v_neg + args.val_cfg * (v_pos - v_neg))
 
     if backup_sd is not None:
         raw_model.load_state_dict(backup_sd, strict=False)
@@ -534,14 +490,26 @@ def _get_moss_truncated_probs(mu: float, s: float, cutoff_a: float, rho: float, 
     return probs.to(device)
 
 
-def sample_timesteps(batch_size: int, step: int, total_steps: int, schedule: str, device: torch.device) -> torch.Tensor:
+def sample_timesteps(batch_size: int, step: int, total_steps: int, schedule: str, device: torch.device, moss_phase: int = 0) -> torch.Tensor:
     """Returns timesteps t in (0, 1] of shape [B, 1, 1, 1]."""
     if schedule != "moss":
         return torch.sigmoid(torch.randn(batch_size, 1, 1, 1, device=device))
 
     frac = float(step) / float(max(1, total_steps))
     T = 1000
-    if frac <= 0.4516:
+    if moss_phase == 0:
+        if frac <= 0.4516:
+            phase = 1
+        elif frac <= 0.6677:
+            phase = 2
+        elif frac <= 0.8839:
+            phase = 3
+        else:
+            phase = 4
+    else:
+        phase = moss_phase
+
+    if phase == 1:
         # Phase 1 (Table 6: steps 1-140k/310k): shift=3, (mu=0, s=1), full-noise override=0.01
         u = torch.sigmoid(torch.randn(batch_size, device=device))
         k = torch.clamp((u * T).floor().long(), 0, T - 1)
@@ -549,13 +517,13 @@ def sample_timesteps(batch_size: int, step: int, total_steps: int, schedule: str
         t = (3.0 * u_grid) / (1.0 + 2.0 * u_grid)
         override = torch.rand(batch_size, device=device) < 0.01
         t = torch.where(override, torch.ones_like(t), t)
-    elif frac <= 0.6677:
+    elif phase == 2:
         # Phase 2 (140k-207k/310k): shift=1, (mu=-1.45, s=1.05), S=1-sigmoid(Z), full-noise override=0.01
         z = torch.randn(batch_size, device=device) * 1.05 - 1.45
         t = (1.0 - torch.sigmoid(z)).clamp(1.0 / T, 1.0)
         override = torch.rand(batch_size, device=device) < 0.01
         t = torch.where(override, torch.ones_like(t), t)
-    elif frac <= 0.8839:
+    elif phase == 3:
         # Phase 3 (207k-274k/310k): shift=1, (mu=-1.45, s=1.05), cutoff=0.95, rho=0
         probs = _get_moss_truncated_probs(-1.45, 1.05, 0.95, 0.0, device, T=T)
         idx = torch.multinomial(probs, batch_size, replacement=True)
@@ -566,36 +534,6 @@ def sample_timesteps(batch_size: int, step: int, total_steps: int, schedule: str
         idx = torch.multinomial(probs, batch_size, replacement=True)
         t = (idx.float() + 1.0) / float(T)
     return t.view(batch_size, 1, 1, 1)
-
-
-def sample_patch_timesteps(
-    batch_size: int,
-    h: int,
-    w: int,
-    step: int,
-    total_steps: int,
-    schedule: str,
-    pf_std: float,
-    device: torch.device,
-) -> torch.Tensor:
-    """
-    Flipped-convention LTG (Logit-Normal Truncated Gaussian, arXiv:2604.19141 Alg. S2) for HDM (t=0 clean, t=1 noise):
-      - Draw cleanest-patch anchor t_min ~ sample_timesteps(...) (compatible with MOSS & logit_normal)
-      - Spread per-patch timesteps upward toward noise: t_i = t_min + |eps| * min((1 - t_min)/2, pf_std)
-      - Replace any t_i > 1 with Uniform(t_min, 1).
-    Returns [B, 1, H, W] in (0, 1].
-    """
-    t_min = sample_timesteps(batch_size, step, total_steps, schedule, device)  # [B, 1, 1, 1]
-    if pf_std <= 0.0:
-        return t_min.expand(batch_size, 1, h, w).contiguous()
-    std_eff = torch.clamp((1.0 - t_min) * 0.5, max=float(pf_std))
-    eps = torch.randn((batch_size, 1, h, w), device=device).abs()
-    t_patch = t_min + eps * std_eff
-    overflow = t_patch > 1.0
-    if overflow.any():
-        t_unif = t_min + torch.rand_like(t_patch) * (1.0 - t_min)
-        t_patch = torch.where(overflow, t_unif, t_patch)
-    return t_patch.clamp(0.0, 1.0)
 
 
 def save_checkpoint(raw_model: LatentMoEHDM, ema_sd, out_dir: Path, step: int, save_dtype, keep_last_n: int):
@@ -662,7 +600,6 @@ def main():
         qb_alpha=args.qb_alpha,
         fp8_moe=args.fp8_moe,
         edm2_mp=args.edm2_mp,
-        patch_forcing=args.patch_forcing,
     )
     raw_model = LatentMoEHDM(cfg).to(device)
     raw_model.set_grad_ckpt(args.grad_ckpt)
@@ -671,17 +608,7 @@ def main():
     resume_file = args.resume or (str(out_dir / "hdm_moe_latest.safetensors") if args.auto_resume and (out_dir / "hdm_moe_latest.safetensors").is_file() else "")
     if resume_file and Path(resume_file).is_file():
         sd = {k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v for k, v in load_file(resume_file, device="cpu").items()}
-        if args.patch_forcing:
-            incompatible = raw_model.load_state_dict(sd, strict=False)
-            bad_missing = [k for k in incompatible.missing_keys if not k.startswith("unc_head.")]
-            if bad_missing or incompatible.unexpected_keys:
-                raise RuntimeError(
-                    f"Unexpected checkpoint mismatch for --patch_forcing: missing={bad_missing}, unexpected={incompatible.unexpected_keys}"
-                )
-            if rank == 0 and incompatible.missing_keys:
-                print(f"[pf] Hot-switching onto uniform-t checkpoint: zero-init {incompatible.missing_keys}", flush=True)
-        else:
-            raw_model.load_state_dict(sd, strict=True)
+        raw_model.load_state_dict(sd, strict=True)
         mp = Path(resume_file).with_suffix(".json")
         if mp.is_file():
             start_step = int(json.loads(mp.read_text(encoding="utf-8")).get("step", 0))
@@ -749,19 +676,10 @@ def main():
     last_save_t = time.time()
     t_log = time.time()
     loss_acc = 0.0
-    unc_loss_acc = 0.0
     log_n = 0
 
     for step in range(start_step + 1, args.steps + 1):
         mult = lr_mult(step - 1, args.warmup_steps, args.steps, args.min_lr_ratio, args.lr_schedule)
-        if args.patch_forcing:
-            if args.pf_std_warmup_steps > 0:
-                pf_prog = min(1.0, float(step - start_step) / float(args.pf_std_warmup_steps))
-                cur_pf_std = args.pf_std * pf_prog
-            else:
-                cur_pf_std = args.pf_std
-        else:
-            cur_pf_std = 0.0
         for name, opt, base_lr in opts:
             if base_lr is not None:
                 for pg in opt.param_groups:
@@ -772,7 +690,6 @@ def main():
             opt.zero_grad(set_to_none=True)
 
         step_loss = 0.0
-        step_unc_loss = 0.0
         for micro in range(args.grad_accum):
             z0, pos_map, log_ar, caps = next(data_iter)
             z0 = z0.to(device, dtype=torch.float32, non_blocking=True)
@@ -781,41 +698,17 @@ def main():
             ctx = encode_hdm_text(tokenizer, te, caps, device, amp_dtype, args.max_txt_len, ctx_dim)
 
             noise = torch.randn_like(z0)
-            if args.patch_forcing:
-                t = sample_patch_timesteps(
-                    z0.size(0), z0.size(2), z0.size(3), step, args.steps, args.timestep_schedule, cur_pf_std, device
-                )
-            else:
-                t = sample_timesteps(z0.size(0), step, args.steps, args.timestep_schedule, device)
+            t = sample_timesteps(z0.size(0), step, args.steps, args.timestep_schedule, device, moss_phase=args.moss_phase)
             z_t = (1.0 - t) * z0 + t * noise
             v_target = noise - z0
 
             sync_ctx = model.no_sync() if (is_ddp and micro < args.grad_accum - 1) else torch.enable_grad()
             with sync_ctx:
                 with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
-                    if args.patch_forcing:
-                        v_pred, logvar = model(
-                            z_t.to(amp_dtype),
-                            t.view(z0.size(0), -1),
-                            ctx=ctx,
-                            pos_map=pos_map,
-                            addon_info=log_ar,
-                            return_unc=True,
-                        )
-                        v_mse = F.mse_loss(v_pred.float(), v_target)
-                        sq_err = (v_target - v_pred.detach().float()).square().mean(dim=1, keepdim=True)
-                        lv = logvar.float().clamp(-10.0, 10.0)
-                        unc_loss = 0.5 * (lv + sq_err * torch.exp(-lv)).mean()
-                        loss = v_mse + args.pf_unc_weight * unc_loss
-                    else:
-                        v_pred = model(z_t.to(amp_dtype), t.view(-1), ctx=ctx, pos_map=pos_map, addon_info=log_ar)
-                        v_mse = F.mse_loss(v_pred.float(), v_target)
-                        unc_loss = None
-                        loss = v_mse
+                    v_pred = model(z_t.to(amp_dtype), t.view(-1), ctx=ctx, pos_map=pos_map, addon_info=log_ar)
+                    loss = F.mse_loss(v_pred.float(), v_target)
                 (loss / float(args.grad_accum)).backward()
-            step_loss += float(v_mse.detach().item()) / float(args.grad_accum)
-            if unc_loss is not None:
-                step_unc_loss += float(unc_loss.detach().item()) / float(args.grad_accum)
+            step_loss += float(loss.detach().item()) / float(args.grad_accum)
 
         gn = float(torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm).item())
         for _, opt, _ in opts:
@@ -833,31 +726,23 @@ def main():
                     ema_sd[k].mul_(args.ema_decay).add_(v.detach().float().cpu(), alpha=1.0 - args.ema_decay)
 
         loss_acc += step_loss
-        unc_loss_acc += step_unc_loss
         log_n += 1
 
         if rank == 0 and (step % args.log_every == 0 or step == start_step + 1):
             dt = max(1e-3, time.time() - t_log)
             sps = log_n / dt
             avg_l = loss_acc / log_n
-            avg_u = unc_loss_acc / log_n
             peak_gb = (torch.cuda.max_memory_allocated(device) / 1e9) if device.type == "cuda" else 0.0
             m2m = moe_stats.get("moe/max_to_mean_load", 0.0)
             dead = moe_stats.get("moe/dead_experts_avg", 0.0)
-            pf_str = f" | unc={avg_u:.3f} | pf_std={cur_pf_std:.3f}" if args.patch_forcing else ""
             print(
-                f"[HDM-MoE {step:07d}/{args.steps}] loss={avg_l:.4f}{pf_str} | gn={gn:.2f} | "
+                f"[HDM-MoE {step:07d}/{args.steps}] loss={avg_l:.4f} | gn={gn:.2f} | "
                 f"m2m={m2m:.2f} | dead={dead:.1f} | lr_m={mult:.3f} | {sps:.2f} st/s | peak={peak_gb:.1f}GB",
                 flush=True,
             )
             if wandb_run is not None:
-                log_dict = {"train/loss": avg_l, "train/gn": gn, "train/lr_mult": mult, **moe_stats}
-                if args.patch_forcing:
-                    log_dict["train/pf_unc_loss"] = avg_u
-                    log_dict["train/pf_std"] = cur_pf_std
-                wandb_run.log(log_dict, step=step)
+                wandb_run.log({"train/loss": avg_l, "train/gn": gn, "train/lr_mult": mult, **moe_stats}, step=step)
             loss_acc = 0.0
-            unc_loss_acc = 0.0
             log_n = 0
             t_log = time.time()
 
