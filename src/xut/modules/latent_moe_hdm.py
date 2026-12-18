@@ -496,6 +496,8 @@ class LatentMoEHDM(nn.Module):
         from torch import _dynamo
 
         _dynamo.config.cache_size_limit = max(getattr(_dynamo.config, "cache_size_limit", 8), 64)
+        # Avoid PyTorch DDPOptimizer SymInt boundary bug ('int' object has no attribute 'meta') with dynamic 4D global_mod
+        _dynamo.config.optimize_ddp = False
         self.adaln_single = torch.compile(self.adaln_single, mode=mode, dynamic=dynamic)
         for i, blk in enumerate(self.blocks):
             self.blocks[i] = torch.compile(blk, mode=mode, dynamic=dynamic)
