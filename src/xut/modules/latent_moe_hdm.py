@@ -402,16 +402,28 @@ class LatentMoEDiTBlock(nn.Module):
         t_txt: int,
         t_scalar: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        # Modulations in FP32 for stability; supports [B, 6, d] (uniform t) and [B, T, 6, d] (Patch Forcing)
-        if global_mod.ndim == 4:
-            mod = global_mod.float() + self.scale_shift_table.float().unsqueeze(1)
-            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = mod.unbind(dim=2)
-        else:
-            mod = global_mod.float() + self.scale_shift_table.float()
-            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
-                x.unsqueeze(1) for x in mod.unbind(dim=1)
-            )
         d = h.size(-1)
+        if global_mod.ndim == 4:
+            # Per-token Patch Forcing modulation: keep RMSNorm in FP32, apply affine/gate in h.dtype (BF16)
+            # to avoid saving 24x [B, T, 6, d] FP32 modulation tensors without grad_ckpt.
+            mod = global_mod.to(h.dtype) + self.scale_shift_table.to(h.dtype).unsqueeze(1)
+            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = mod.unbind(dim=2)
+            h_norm1 = F.rms_norm(h.float(), (d,), eps=1e-6).to(h.dtype)
+            h_attn_in = h_norm1 * (1.0 + scale_msa) + shift_msa
+            attn_out = self.attn(h_attn_in, pos_map=pos_map, t_txt=t_txt)
+            h = h + gate_msa * attn_out
+
+            h_norm2 = F.rms_norm(h.float(), (d,), eps=1e-6).to(h.dtype)
+            h_mlp_in = h_norm2 * (1.0 + scale_mlp) + shift_mlp
+            mlp_out = self.moe(h_mlp_in, t_scalar=t_scalar)
+            h = h + gate_mlp * mlp_out
+            return h
+
+        # Uniform-t path: modulations in FP32
+        mod = global_mod.float() + self.scale_shift_table.float()
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
+            x.unsqueeze(1) for x in mod.unbind(dim=1)
+        )
 
         if self.edm2_mp:
             h_norm1 = F.rms_norm(h.float(), (d,), eps=1e-6)
