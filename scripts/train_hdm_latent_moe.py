@@ -101,6 +101,8 @@ def parse_args():
     p.add_argument("--num_workers", type=int, default=4)
     p.add_argument("--grad_ckpt", action="store_true")
     p.add_argument("--compile", action="store_true", help="torch.compile blocks, Qwen3 TE, and Newton-Schulz")
+    p.add_argument("--compile_mode", type=str, default="default", choices=["default", "max-autotune", "max-autotune-no-cudagraphs"], help="torch.compile mode")
+    p.add_argument("--txt_bucket_pool", type=int, default=0, help="Prefetch N microbatches and length-bucket captions to cut padding (e.g. 8 or 16)")
     p.add_argument("--seed", type=int, default=42)
 
     # Validation & Checkpointing
@@ -336,14 +338,15 @@ _EMPTY_EMB_CACHE: dict[tuple[int, int, str, torch.dtype], torch.Tensor] = {}
 
 
 @torch.no_grad()
-def encode_hdm_text(tokenizer, te: MultiLayerTextEncoder, texts: list[str], device: torch.device, amp_dtype: torch.dtype, max_len: int, out_dim: int):
+def encode_hdm_text(tokenizer, te: MultiLayerTextEncoder, texts: list[str], device: torch.device, amp_dtype: torch.dtype, max_len: int, out_dim: int, pad_mult: int = 0):
     # Skip CFG-dropped empty prompts in Qwen3 TE (reuses cached empty-string embedding -> ~10% faster TE)
+    pad_kw = {"pad_to_multiple_of": pad_mult} if pad_mult > 0 else {}
     non_empty_idx = [i for i, t in enumerate(texts) if t]
     if not non_empty_idx:
         return torch.zeros((len(texts), 8, out_dim), device=device, dtype=amp_dtype)
 
     if len(non_empty_idx) == len(texts):
-        toks = tokenizer(texts, padding=True, truncation=True, max_length=max_len, return_tensors="pt")
+        toks = tokenizer(texts, padding=True, truncation=True, max_length=max_len, return_tensors="pt", **pad_kw)
         if toks["input_ids"].size(1) == 0:
             return torch.zeros((len(texts), 8, out_dim), device=device, dtype=amp_dtype)
         with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
@@ -351,7 +354,7 @@ def encode_hdm_text(tokenizer, te: MultiLayerTextEncoder, texts: list[str], devi
         return emb.to(amp_dtype)
 
     non_empty_texts = [texts[i] for i in non_empty_idx]
-    toks = tokenizer(non_empty_texts, padding=True, truncation=True, max_length=max_len, return_tensors="pt")
+    toks = tokenizer(non_empty_texts, padding=True, truncation=True, max_length=max_len, return_tensors="pt", **pad_kw)
     seq_len = int(toks["input_ids"].size(1))
     if seq_len == 0:
         return torch.zeros((len(texts), 8, out_dim), device=device, dtype=amp_dtype)
@@ -629,11 +632,12 @@ def main():
 
     if args.compile and device.type == "cuda":
         global _zeropower_via_newtonschulz5
-        raw_model.compile_blocks(mode="default", dynamic=True)
-        te = torch.compile(te, mode="default", dynamic=True)
+        cmode = args.compile_mode
+        raw_model.compile_blocks(mode=cmode, dynamic=True)
+        te = torch.compile(te, mode=cmode, dynamic=True)
         _zeropower_via_newtonschulz5 = torch.compile(_zeropower_via_newtonschulz5, mode="default")
         if rank == 0:
-            print("[perf] Compiled LatentMoE blocks, Qwen3 TE, and Newton-Schulz with Triton", flush=True)
+            print(f"[perf] Compiled LatentMoE blocks, Qwen3 TE (mode={cmode}), and Newton-Schulz with Triton", flush=True)
 
     if rank == 0:
         tot_p, act_p = raw_model.count_params()
@@ -678,6 +682,34 @@ def main():
     loss_acc = 0.0
     log_n = 0
 
+    def _next_microbatch(queue: list):
+        if args.txt_bucket_pool <= 1:
+            return next(data_iter)
+        if not queue:
+            zs_l, pms_l, ars_l, caps_l = [], [], [], []
+            for _ in range(args.txt_bucket_pool):
+                zb, pmb, arb, cb = next(data_iter)
+                zs_l.append(zb)
+                pms_l.append(pmb)
+                ars_l.append(arb)
+                caps_l.extend(cb)
+            z_all = torch.cat(zs_l, dim=0)
+            pm_all = torch.cat(pms_l, dim=0)
+            ar_all = torch.cat(ars_l, dim=0)
+            order = sorted(range(len(caps_l)), key=lambda i: len(caps_l[i]))
+            bs = args.batch_size
+            buckets = []
+            for s in range(0, len(order), bs):
+                idx = order[s : s + bs]
+                idx_t = torch.tensor(idx, dtype=torch.long)
+                buckets.append((z_all[idx_t], pm_all[idx_t], ar_all[idx_t], [caps_l[i] for i in idx]))
+            random.shuffle(buckets)
+            queue.extend(buckets)
+        return queue.pop()
+
+    mb_queue: list = []
+    pad_mult = 16 if args.txt_bucket_pool > 1 else 0
+
     for step in range(start_step + 1, args.steps + 1):
         mult = lr_mult(step - 1, args.warmup_steps, args.steps, args.min_lr_ratio, args.lr_schedule)
         for name, opt, base_lr in opts:
@@ -691,11 +723,11 @@ def main():
 
         step_loss = 0.0
         for micro in range(args.grad_accum):
-            z0, pos_map, log_ar, caps = next(data_iter)
+            z0, pos_map, log_ar, caps = _next_microbatch(mb_queue)
             z0 = z0.to(device, dtype=torch.float32, non_blocking=True)
             pos_map = pos_map.to(device, non_blocking=True)
             log_ar = log_ar.to(device, non_blocking=True)
-            ctx = encode_hdm_text(tokenizer, te, caps, device, amp_dtype, args.max_txt_len, ctx_dim)
+            ctx = encode_hdm_text(tokenizer, te, caps, device, amp_dtype, args.max_txt_len, ctx_dim, pad_mult=pad_mult)
 
             noise = torch.randn_like(z0)
             t = sample_timesteps(z0.size(0), step, args.steps, args.timestep_schedule, device, moss_phase=args.moss_phase)
