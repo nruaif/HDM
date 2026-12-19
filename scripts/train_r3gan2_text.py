@@ -273,8 +273,8 @@ def run_validation(raw_G: R3GAN2LGenerator, ema_sd, te, tokenizer, val_prompts, 
         del backup
 
     vae = AutoencoderKLFlux2.from_pretrained(args.flux2_repo, subfolder="vae", torch_dtype=amp_dtype, token=hf_token).to(device).eval()
-    bn_mean = unpatchify_flux2_latents(vae.bn.running_mean.to(device=device, dtype=torch.float32).view(1, 128, 1, 1))
-    bn_std = unpatchify_flux2_latents(torch.sqrt(vae.bn.running_var.to(device=device, dtype=torch.float32).view(1, 128, 1, 1) + float(vae.config.batch_norm_eps)))
+    bn_mean = unpatchify_flux2_latents(vae.bn.running_mean.to(device=device, dtype=torch.float32).view(1, 128, 1, 1)).repeat(1, 1, lat32.shape[2] // 2, lat32.shape[3] // 2)
+    bn_std = unpatchify_flux2_latents(torch.sqrt(vae.bn.running_var.to(device=device, dtype=torch.float32).view(1, 128, 1, 1) + float(vae.config.batch_norm_eps))).repeat(1, 1, lat32.shape[2] // 2, lat32.shape[3] // 2)
     z32 = (lat32 * bn_std + bn_mean).to(amp_dtype)
     pils = []
     for i in range(n):
