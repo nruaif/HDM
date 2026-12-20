@@ -75,6 +75,8 @@ def parse_args():
     p.add_argument("--expert_lr_mult", type=float, default=1.0, help="Optional multiplier for routed expert Muon LR")
     p.add_argument("--weight_decay", type=float, default=0.05)
     p.add_argument("--muon_wd", type=float, default=0.01)
+    p.add_argument("--normuon", action="store_true", help="Use NorMuon (arXiv:2510.05491): row-wise beta2 second-moment normalization + Frobenius norm preservation")
+    p.add_argument("--normuon_beta2", type=float, default=0.95, help="NorMuon row-wise second-moment EMA decay (default 0.95)")
     p.add_argument("--warmup_steps", type=int, default=2000)
     p.add_argument("--lr_schedule", type=str, default="cosine", choices=["cosine", "constant"])
     p.add_argument("--min_lr_ratio", type=float, default=0.1)
@@ -144,19 +146,49 @@ def _zeropower_via_newtonschulz5(G: torch.Tensor, steps: int = 5) -> torch.Tenso
     return X.to(G.dtype)
 
 
+@torch.no_grad()
+def _apply_normuon_scaling(orth: torch.Tensor, v_buf: torch.Tensor, beta2: float = 0.95, eps: float = 1e-10) -> torch.Tensor:
+    """
+    NorMuon (arXiv:2510.05491) neuron-wise (row-wise) second-moment normalization with Frobenius norm preservation:
+      v_buf: FP32 [..., M, 1] tracking EMA of mean(O^2, dim=-1)
+      O' = O / sqrt(v_buf + eps)
+      O_final = O' * (||O||_F / ||O'||_F)
+    """
+    o_f = orth.float()
+    vnorm_orig = o_f.norm(dim=(-2, -1), keepdim=True)
+    v_mean = o_f.square().mean(dim=-1, keepdim=True)
+    v_buf.lerp_(v_mean, 1.0 - beta2)
+    o_scaled = o_f * torch.rsqrt(v_buf.clamp_min(eps))
+    vnorm_new = o_scaled.norm(dim=(-2, -1), keepdim=True)
+    return (o_scaled * (vnorm_orig / vnorm_new.clamp_min(eps))).to(orth.dtype)
+
+
 class BatchedExpertMuon(torch.optim.Optimizer):
     """
-    Stacked Multi-Layer DP-Sharded (ZeRO-1) Muon optimizer for both:
+    Stacked Multi-Layer DP-Sharded (ZeRO-1) Muon / NorMuon optimizer for both:
       1. Packed 3D routed expert weights `[N_experts, out_dim, in_dim]` (stacks all L layers of identical
          shape into `[L * (N_experts / world), out_dim, in_dim]` -> 1 batched Newton-Schulz + 1 async all_gather
          per shape bucket instead of 48 serial loops & 48 blocking barriers).
       2. Same-shaped 2D hidden matrices `[out_dim, in_dim]` across layers (shards `L` matrices across DP ranks
          into `[L / world, out_dim, in_dim]` -> 1 batched Newton-Schulz + 1 async all_gather per shape bucket).
+      Optionally applies NorMuon (`arXiv:2510.05491`) row-wise beta2 adaptive normalization + norm preservation.
       Applies Moonlight RMS LR scaling (`0.2 * sqrt(max(out, in))`).
     """
 
-    def __init__(self, params, lr: float = 3e-4, momentum: float = 0.95, weight_decay: float = 0.01, ns_steps: int = 5):
-        super().__init__(params, dict(lr=lr, momentum=momentum, weight_decay=weight_decay, ns_steps=ns_steps))
+    def __init__(
+        self,
+        params,
+        lr: float = 3e-4,
+        momentum: float = 0.95,
+        weight_decay: float = 0.01,
+        ns_steps: int = 5,
+        normuon: bool = False,
+        beta2: float = 0.95,
+    ):
+        super().__init__(
+            params,
+            dict(lr=lr, momentum=momentum, weight_decay=weight_decay, ns_steps=ns_steps, normuon=bool(normuon), beta2=float(beta2)),
+        )
         self._shape_buckets_cache: dict[int, list] = {}
 
     def _get_buckets(self, group_idx: int, params: list[torch.nn.Parameter]):
@@ -187,6 +219,8 @@ class BatchedExpertMuon(torch.optim.Optimizer):
             beta = group["momentum"]
             wd = group["weight_decay"]
             ns_steps = group["ns_steps"]
+            use_normuon = group.get("normuon", False)
+            beta2 = group.get("beta2", 0.95)
             buckets = self._get_buckets(g_idx, group["params"])
 
             for plist in buckets:
@@ -211,6 +245,10 @@ class BatchedExpertMuon(torch.optim.Optimizer):
                     sbuf.lerp_(g_stack, 1.0 - beta)
                     upd = g_stack.lerp_(sbuf, beta)
                     orth = _zeropower_via_newtonschulz5(upd.flatten(0, 1), steps=ns_steps).view(L, chunk, m_dim, k_dim)
+                    if use_normuon:
+                        if "_stacked_vbuf" not in st0 or st0["_stacked_vbuf"].shape != (L, chunk, m_dim, 1):
+                            st0["_stacked_vbuf"] = torch.zeros((L, chunk, m_dim, 1), dtype=torch.float32, device=p0.device)
+                        orth = _apply_normuon_scaling(orth, st0["_stacked_vbuf"], beta2=beta2)
 
                     p_stack = torch.stack([p.data[s0:s1] for p in plist], dim=0)
                     if wd > 0.0:
@@ -239,6 +277,10 @@ class BatchedExpertMuon(torch.optim.Optimizer):
                     sbuf.lerp_(g_stack, 1.0 - beta)
                     upd = g_stack.lerp_(sbuf, beta)
                     orth = _zeropower_via_newtonschulz5(upd, steps=ns_steps)
+                    if use_normuon:
+                        if "_stacked_vbuf_2d" not in st0 or st0["_stacked_vbuf_2d"].shape != (l_chunk, m_dim, 1):
+                            st0["_stacked_vbuf_2d"] = torch.zeros((l_chunk, m_dim, 1), dtype=torch.float32, device=p0.device)
+                        orth = _apply_normuon_scaling(orth, st0["_stacked_vbuf_2d"], beta2=beta2)
 
                     p_stack = torch.stack([p.data for p in my_ps], dim=0)
                     if wd > 0.0:
@@ -264,6 +306,11 @@ class BatchedExpertMuon(torch.optim.Optimizer):
                     upd = g_stack.lerp_(sbuf, beta)
                     flat_upd = upd.flatten(0, 1) if p0.ndim == 3 else upd
                     orth = _zeropower_via_newtonschulz5(flat_upd, steps=ns_steps).view(bshape)
+                    if use_normuon:
+                        vshape = (*bshape[:-1], 1)
+                        if "_stacked_vbuf_loc" not in st0 or st0["_stacked_vbuf_loc"].shape != vshape:
+                            st0["_stacked_vbuf_loc"] = torch.zeros(vshape, dtype=torch.float32, device=p0.device)
+                        orth = _apply_normuon_scaling(orth, st0["_stacked_vbuf_loc"], beta2=beta2)
                     for i, p in enumerate(plist):
                         if wd > 0.0:
                             p.data.mul_(1.0 - lr * wd)
@@ -278,6 +325,11 @@ class BatchedExpertMuon(torch.optim.Optimizer):
                         buf.lerp_(g, 1.0 - beta)
                         upd = g.lerp(buf, beta)
                         orth = _zeropower_via_newtonschulz5(upd, steps=ns_steps)
+                        if use_normuon:
+                            vshape = (*p.shape[:-1], 1)
+                            if "second_moment_buffer" not in state:
+                                state["second_moment_buffer"] = torch.zeros(vshape, dtype=torch.float32, device=p.device)
+                            orth = _apply_normuon_scaling(orth, state["second_moment_buffer"], beta2=beta2)
                         if wd > 0.0:
                             p.data.mul_(1.0 - lr * wd)
                         p.data.add_(orth, alpha=-(lr * scale))
@@ -327,15 +379,20 @@ def build_hybrid_muon_adamw(model: LatentMoEHDM, args):
     muon_wd = 0.0 if getattr(args, "edm2_mp", False) else args.muon_wd
     optimizers = []
 
-    # 1. Stacked & DP-sharded 2D Muon
+    use_normuon = bool(getattr(args, "normuon", False))
+    beta2 = float(getattr(args, "normuon_beta2", 0.95))
+
+    # 1. Stacked & DP-sharded 2D Muon / NorMuon
     opt_muon_2d = BatchedExpertMuon(
-        muon_2d, lr=args.muon_lr, momentum=0.95, weight_decay=muon_wd
+        muon_2d, lr=args.muon_lr, momentum=0.95, weight_decay=muon_wd, normuon=use_normuon, beta2=beta2
     )
     optimizers.append(("muon2d", opt_muon_2d, args.muon_lr))
 
-    # 2. Stacked & DP-sharded 3D Expert Muon
+    # 2. Stacked & DP-sharded 3D Expert Muon / NorMuon
     exp_lr = args.muon_lr * args.expert_lr_mult
-    opt_exp_3d = BatchedExpertMuon(expert_3d, lr=exp_lr, momentum=0.95, weight_decay=muon_wd)
+    opt_exp_3d = BatchedExpertMuon(
+        expert_3d, lr=exp_lr, momentum=0.95, weight_decay=muon_wd, normuon=use_normuon, beta2=beta2
+    )
     optimizers.append(("muon3d", opt_exp_3d, exp_lr))
 
     # 3. Fused AdamW for 1D, AdaLN-Single, out_proj, RoPE, and FP32 router
@@ -789,13 +846,15 @@ def main():
             print("[edm2] Enabled magnitude-preserving mode (input/post RMSNorm, mp_sum, mp_silu, forced weight norm, muon_wd=0)", flush=True)
 
     if args.compile and device.type == "cuda":
-        global _zeropower_via_newtonschulz5
+        global _zeropower_via_newtonschulz5, _apply_normuon_scaling
         cmode = args.compile_mode
         raw_model.compile_blocks(mode=cmode, dynamic=True)
         te = torch.compile(te, mode=cmode, dynamic=True)
         _zeropower_via_newtonschulz5 = torch.compile(_zeropower_via_newtonschulz5, mode="default")
+        _apply_normuon_scaling = torch.compile(_apply_normuon_scaling, mode="default")
         if rank == 0:
-            print(f"[perf] Compiled LatentMoE blocks, Qwen3 TE (mode={cmode}), and Newton-Schulz with Triton", flush=True)
+            opt_tag = f"NorMuon(beta2={args.normuon_beta2})" if args.normuon else "Muon"
+            print(f"[perf] Compiled LatentMoE blocks, Qwen3 TE (mode={cmode}), and {opt_tag} Newton-Schulz with Triton", flush=True)
 
     if rank == 0:
         tot_p, act_p = raw_model.count_params()
