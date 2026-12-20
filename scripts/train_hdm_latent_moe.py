@@ -884,8 +884,6 @@ def main():
             opt.zero_grad(set_to_none=True)
 
         for micro in range(args.grad_accum):
-            if args.logit_qb and args.grad_accum > 1:
-                raw_model.set_record_qb(micro == args.grad_accum - 1)
             batch_item = _next_microbatch(mb_queue)
             if use_worker_tok:
                 z0, pos_map, log_ar, input_ids, attention_mask, non_empty_idx = batch_item
