@@ -23,12 +23,16 @@ from .axial_rope import AxialRoPE, make_axial_pos
 try:
     from .triton_grouped_gemm import (
         triton_grouped_linear as _triton_grouped_linear,
+        triton_grouped_linear_swiglu as _triton_grouped_linear_swiglu,
+        triton_hist_128 as _triton_hist_128,
         triton_moe_permute as _triton_moe_permute,
         triton_moe_weighted_unpermute as _triton_moe_weighted_unpermute,
         triton_swiglu as _triton_swiglu,
     )
 except Exception:
     _triton_grouped_linear = None
+    _triton_grouped_linear_swiglu = None
+    _triton_hist_128 = None
     _triton_moe_permute = None
     _triton_moe_weighted_unpermute = None
     _triton_swiglu = None
@@ -136,23 +140,43 @@ class JointAttention(nn.Module):
 
     def forward(self, h: torch.Tensor, pos_map: torch.Tensor, t_txt: int) -> torch.Tensor:
         b, seq_len, d = h.shape
-        q, k, v = self.qkv(h).view(b, seq_len, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        # Keep native [B, T, H, D] (BSHD) layout for coalesced FlashAttention backward & single-pass AxialRoPE
+        q, k, v = self.qkv(h).view(b, seq_len, 3, self.num_heads, self.head_dim).unbind(dim=2)
         q = self.q_norm(q)
         k = self.k_norm(k)
 
-        # Apply 2D Axial RoPE to visual slice [t_txt:] only
-        if t_txt > 0:
-            q_txt, q_vis = q[:, :, :t_txt, :], q[:, :, t_txt:, :]
-            k_txt, k_vis = k[:, :, :t_txt, :], k[:, :, t_txt:, :]
-            q_vis = self.rope(q_vis, pos_map)
-            k_vis = self.rope(k_vis, pos_map)
-            q = torch.cat([q_txt, q_vis], dim=2)
-            k = torch.cat([k_txt, k_vis], dim=2)
+        half_rot = self.rope.freqs.shape[1] * self.rope.freqs.shape[2]
+        if self.rope.start_index == 0 and half_rot * 2 == self.head_dim:
+            angles = (pos_map[..., None, None, :].float() * self.rope.freqs.float().exp()).flatten(-2, -1)
+            cos = angles.cos().to(q.dtype)
+            sin = angles.sin().to(q.dtype)
+            if t_txt > 0:
+                q_txt, q_vis = q[:, :t_txt], q[:, t_txt:]
+                k_txt, k_vis = k[:, :t_txt], k[:, t_txt:]
+                qv0, qv1 = q_vis.unflatten(-1, (-1, 2)).unbind(-1)
+                kv0, kv1 = k_vis.unflatten(-1, (-1, 2)).unbind(-1)
+                q_vis = torch.stack((qv0 * cos - qv1 * sin, qv1 * cos + qv0 * sin), dim=-1).flatten(-2)
+                k_vis = torch.stack((kv0 * cos - kv1 * sin, kv1 * cos + kv0 * sin), dim=-1).flatten(-2)
+                q = torch.cat([q_txt, q_vis], dim=1)
+                k = torch.cat([k_txt, k_vis], dim=1)
+            else:
+                q0, q1 = q.unflatten(-1, (-1, 2)).unbind(-1)
+                k0, k1 = k.unflatten(-1, (-1, 2)).unbind(-1)
+                q = torch.stack((q0 * cos - q1 * sin, q1 * cos + q0 * sin), dim=-1).flatten(-2)
+                k = torch.stack((k0 * cos - k1 * sin, k1 * cos + k0 * sin), dim=-1).flatten(-2)
         else:
-            q = self.rope(q, pos_map)
-            k = self.rope(k, pos_map)
+            q = q.transpose(1, 2)
+            k = k.transpose(1, 2)
+            if t_txt > 0:
+                q = torch.cat([q[:, :, :t_txt, :], self.rope(q[:, :, t_txt:, :], pos_map)], dim=2)
+                k = torch.cat([k[:, :, :t_txt, :], self.rope(k[:, :, t_txt:, :], pos_map)], dim=2)
+            else:
+                q = self.rope(q, pos_map)
+                k = self.rope(k, pos_map)
+            q = q.transpose(1, 2)
+            k = k.transpose(1, 2)
 
-        attn = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+        attn = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), is_causal=False)
         return self.proj(attn.transpose(1, 2).reshape(b, seq_len, d))
 
 
@@ -182,6 +206,8 @@ class LatentMoEFFN(nn.Module):
         self.qb_subsample = int(cfg.qb_subsample)
         self.fp8_moe = bool(cfg.fp8_moe)
         self.edm2_mp = bool(cfg.edm2_mp)
+        self.record_qb = True
+        self._has_qb_obs = False
 
         # Shared expert in full dim d
         self.shared_gate_up = nn.Linear(d, 2 * ms, bias=False)
@@ -220,12 +246,15 @@ class LatentMoEFFN(nn.Module):
     ):
         n_exp = self.num_routed_experts
         if counts is None:
-            flat_idx = topk_idx.reshape(-1).to(torch.int64)
-            counts = torch.zeros(n_exp, device=logits.device, dtype=torch.int64)
-            counts.scatter_add_(0, flat_idx, torch.ones_like(flat_idx))
+            if n_exp == 128 and _triton_hist_128 is not None and logits.is_cuda:
+                counts = _triton_hist_128(topk_idx.reshape(-1).to(torch.int32))
+            else:
+                flat_idx = topk_idx.reshape(-1).to(torch.int64)
+                counts = torch.zeros(n_exp, device=logits.device, dtype=torch.int64)
+                counts.scatter_add_(0, flat_idx, torch.ones_like(flat_idx))
         self.step_counts.add_(counts)
 
-        if self.use_logit_qb:
+        if self.use_logit_qb and self.record_qb:
             # Exact per-token threshold tau_{t,-e} on a subsampled token slice for interval QB
             m_tot = logits.size(0) * logits.size(1)
             log_2d = logits.reshape(m_tot, n_exp)
@@ -257,17 +286,7 @@ class LatentMoEFFN(nn.Module):
             b_target = torch.clamp(torch.zeros_like(b_low), min=b_low, max=b_high)
             self.qb_target_sum.add_(b_target)
             self.qb_target_n.add_(1.0)
-
-        if t_scalar is not None:
-            b_sz = logits.size(0)
-            t_b = t_scalar.reshape(b_sz).float()
-            idx_b = topk_idx.reshape(b_sz, -1).to(torch.int64)
-            # Single zero-sync scatter_add_ for all 3 timestep buckets (0=high, 1=mid, 2=low)
-            bucket_id = torch.where(t_b >= 0.67, 0, torch.where(t_b >= 0.33, 1, 2)).to(torch.int64)
-            flat_be = (bucket_id.unsqueeze(1) * n_exp + idx_b).reshape(-1)
-            flat_bc = torch.zeros(3 * n_exp, device=logits.device, dtype=torch.int64)
-            flat_bc.scatter_add_(0, flat_be, torch.ones_like(flat_be))
-            self.bucket_counts.add_(flat_bc.view(3, n_exp))
+            self._has_qb_obs = True
 
     def route(self, h: torch.Tensor, t_scalar: torch.Tensor | None = None, record_stats: bool = True):
         logits = F.linear(h.float(), self.router_weight.float())  # [B, T, N]
@@ -302,8 +321,11 @@ class LatentMoEFFN(nn.Module):
         offs = counts.cumsum(0, dtype=torch.int32)
         w1 = self.w_gate_up if self.w_gate_up.dtype == z_sorted.dtype else self.w_gate_up.to(z_sorted.dtype)
         w2 = self.w_down_exp if self.w_down_exp.dtype == z_sorted.dtype else self.w_down_exp.to(z_sorted.dtype)
-        gu = _triton_grouped_linear(z_sorted, w1, offs, use_fp8=self.fp8_moe)
-        h_e = _triton_swiglu(gu, mp_silu=self.edm2_mp)
+        if not self.fp8_moe and _triton_grouped_linear_swiglu is not None:
+            h_e = _triton_grouped_linear_swiglu(z_sorted, w1, offs, mp_silu=self.edm2_mp)
+        else:
+            gu = _triton_grouped_linear(z_sorted, w1, offs, use_fp8=self.fp8_moe)
+            h_e = _triton_swiglu(gu, mp_silu=self.edm2_mp)
         out_sorted = _triton_grouped_linear(h_e, w2, offs, use_fp8=self.fp8_moe)
         return _triton_moe_weighted_unpermute(out_sorted, weights_2d.to(out_sorted.dtype), inv_order_2d)
 
@@ -336,9 +358,12 @@ class LatentMoEFFN(nn.Module):
         order = torch.argsort(flat_exp, stable=False)
         sorted_tok = flat_tok[order]
 
-        flat_exp_i64 = topk_idx.reshape(-1).to(torch.int64)
-        counts = torch.zeros(self.num_routed_experts, device=h.device, dtype=torch.int64)
-        counts.scatter_add_(0, flat_exp_i64, torch.ones_like(flat_exp_i64))
+        if self.num_routed_experts == 128 and _triton_hist_128 is not None and h.is_cuda:
+            counts = _triton_hist_128(flat_exp)
+        else:
+            flat_exp_i64 = flat_exp.to(torch.int64)
+            counts = torch.zeros(self.num_routed_experts, device=h.device, dtype=torch.int64)
+            counts.scatter_add_(0, flat_exp_i64, torch.ones_like(flat_exp_i64))
         if self.training:
             self._record_routing_stats(logits, sel_scores, topk_idx, t_scalar, counts=counts)
 
@@ -451,6 +476,12 @@ class LatentMoEHDM(nn.Module):
     def set_grad_ckpt(self, enabled: bool):
         self.grad_ckpt = bool(enabled)
 
+    def set_record_qb(self, enabled: bool):
+        flag = bool(enabled)
+        for blk in self.blocks:
+            orig = getattr(blk, "_orig_mod", blk)
+            orig.moe.record_qb = flag
+
     def cast_experts_dtype(self, dtype: torch.dtype):
         """Store packed 3D routed expert weights natively in BF16 (zero forward cast for F.grouped_mm)."""
         for blk in self.blocks:
@@ -461,6 +492,7 @@ class LatentMoEHDM(nn.Module):
         from torch import _dynamo
 
         _dynamo.config.cache_size_limit = max(getattr(_dynamo.config, "cache_size_limit", 8), 64)
+        _dynamo.config.recompile_limit = max(getattr(_dynamo.config, "recompile_limit", 8), 64)
         self.adaln_single = torch.compile(self.adaln_single, mode=mode, dynamic=dynamic)
         for i, blk in enumerate(self.blocks):
             self.blocks[i] = torch.compile(blk, mode=mode, dynamic=dynamic)
@@ -585,53 +617,56 @@ class LatentMoEHDM(nn.Module):
             blk.moe.expert_bias.zero_()
 
     @torch.no_grad()
-    def update_expert_biases(self, gamma: float = 1e-3, distributed: bool = False) -> dict[str, float]:
+    def update_expert_biases(self, gamma: float = 1e-3, distributed: bool = False, log_stats: bool = True) -> dict[str, float]:
+        orig_blocks = [getattr(blk, "_orig_mod", blk) for blk in self.blocks]
         if gamma <= 0.0:
-            for blk in self.blocks:
+            for blk in orig_blocks:
                 blk.moe.step_counts.zero_()
-                blk.moe.bucket_counts.zero_()
                 blk.moe.qb_target_sum.zero_()
                 blk.moe.qb_target_n.zero_()
+                blk.moe._has_qb_obs = False
             return {}
 
-        # Batch all 24 layers into 1 stacked all_reduce instead of 48 sequential NCCL barriers
-        counts_stack = torch.stack([blk.moe.step_counts for blk in self.blocks], dim=0)  # [L, N]
+        # Batch all 24 layers into 1 stacked all_reduce with zero CPU-GPU .item() stalls
+        counts_stack = torch.stack([blk.moe.step_counts for blk in orig_blocks], dim=0)  # [L, N]
         if distributed and torch.distributed.is_initialized():
             torch.distributed.all_reduce(counts_stack, op=torch.distributed.ReduceOp.SUM)
 
         qb_targets = None
-        if self.cfg.use_logit_qb:
-            n_obs = float(self.blocks[0].moe.qb_target_n.item())
-            if n_obs > 0.0:
-                qb_targets = torch.stack(
-                    [blk.moe.qb_target_sum / blk.moe.qb_target_n.clamp_min(1.0) for blk in self.blocks], dim=0
-                )  # [L, N]
-                if distributed and torch.distributed.is_initialized():
-                    torch.distributed.all_reduce(qb_targets, op=torch.distributed.ReduceOp.AVG)
+        if self.cfg.use_logit_qb and orig_blocks[0].moe._has_qb_obs:
+            qb_targets = torch.stack(
+                [blk.moe.qb_target_sum / blk.moe.qb_target_n.clamp_min(1.0) for blk in orig_blocks], dim=0
+            )  # [L, N]
+            if distributed and torch.distributed.is_initialized():
+                torch.distributed.all_reduce(qb_targets, op=torch.distributed.ReduceOp.AVG)
 
         c_f = counts_stack.float()
         mean_c = c_f.mean(dim=-1, keepdim=True)  # [L, 1]
-        valid = mean_c.squeeze(-1) > 0
+        valid = mean_c > 0  # [L, 1] GPU bool mask (no host sync!)
         alpha = min(1.0, float(self.cfg.qb_alpha))
 
-        for i, blk in enumerate(self.blocks):
+        for i, blk in enumerate(orig_blocks):
             moe = blk.moe
-            if valid[i]:
-                if qb_targets is not None:
-                    moe.expert_bias.lerp_(qb_targets[i], alpha)
-                else:
-                    delta = torch.sign(mean_c[i] - c_f[i])
-                    moe.expert_bias.add_(float(gamma) * delta)
+            if qb_targets is not None:
+                upd = torch.lerp(moe.expert_bias, qb_targets[i], alpha)
+            else:
+                upd = moe.expert_bias + float(gamma) * torch.sign(mean_c[i] - c_f[i])
+            moe.expert_bias.copy_(torch.where(valid[i], upd, moe.expert_bias))
             moe.step_counts.zero_()
-            moe.bucket_counts.zero_()
             moe.qb_target_sum.zero_()
             moe.qb_target_n.zero_()
+            moe._has_qb_obs = False
 
-        max_to_mean = (c_f.max(dim=-1).values / (mean_c.squeeze(-1) + 1e-6)).mean().item()
-        min_to_mean = (c_f.min(dim=-1).values / (mean_c.squeeze(-1) + 1e-6)).mean().item()
-        dead_avg = (counts_stack == 0).sum().float().item() / float(len(self.blocks))
+        if not log_stats:
+            return {}
+
+        stats_gpu = torch.stack([
+            (c_f.max(dim=-1).values / (mean_c.squeeze(-1) + 1e-6)).mean(),
+            (c_f.min(dim=-1).values / (mean_c.squeeze(-1) + 1e-6)).mean(),
+            (counts_stack == 0).sum().float() / float(len(orig_blocks)),
+        ]).cpu()
         return {
-            "moe/max_to_mean_load": float(max_to_mean),
-            "moe/min_to_mean_load": float(min_to_mean),
-            "moe/dead_experts_avg": float(dead_avg),
+            "moe/max_to_mean_load": float(stats_gpu[0].item()),
+            "moe/min_to_mean_load": float(stats_gpu[1].item()),
+            "moe/dead_experts_avg": float(stats_gpu[2].item()),
         }

@@ -146,15 +146,32 @@ def _zeropower_via_newtonschulz5(G: torch.Tensor, steps: int = 5) -> torch.Tenso
 
 class BatchedExpertMuon(torch.optim.Optimizer):
     """
-    DP-Sharded (ZeRO-1) Muon optimizer for packed 3D routed expert weights `[N_experts, out_dim, in_dim]`:
-      - Shards the `N_experts` dimension across DP ranks (each GPU runs 5-step Newton-Schulz on only
-        `N / world_size` experts and stores only `1 / world_size` of the momentum buffers!), then
-        syncs updated expert shards via `all_gather_into_tensor`.
-      - Applies Moonlight RMS LR scaling (`0.2 * sqrt(max(out, in))`).
+    Stacked Multi-Layer DP-Sharded (ZeRO-1) Muon optimizer for both:
+      1. Packed 3D routed expert weights `[N_experts, out_dim, in_dim]` (stacks all L layers of identical
+         shape into `[L * (N_experts / world), out_dim, in_dim]` -> 1 batched Newton-Schulz + 1 async all_gather
+         per shape bucket instead of 48 serial loops & 48 blocking barriers).
+      2. Same-shaped 2D hidden matrices `[out_dim, in_dim]` across layers (shards `L` matrices across DP ranks
+         into `[L / world, out_dim, in_dim]` -> 1 batched Newton-Schulz + 1 async all_gather per shape bucket).
+      Applies Moonlight RMS LR scaling (`0.2 * sqrt(max(out, in))`).
     """
 
     def __init__(self, params, lr: float = 3e-4, momentum: float = 0.95, weight_decay: float = 0.01, ns_steps: int = 5):
         super().__init__(params, dict(lr=lr, momentum=momentum, weight_decay=weight_decay, ns_steps=ns_steps))
+        self._shape_buckets_cache: dict[int, list] = {}
+
+    def _get_buckets(self, group_idx: int, params: list[torch.nn.Parameter]):
+        active = [p for p in params if p.grad is not None]
+        key = (group_idx, len(active), tuple(id(p) for p in active))
+        cached = self._shape_buckets_cache.get(group_idx)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        by_sig: dict[tuple, list[torch.nn.Parameter]] = {}
+        for p in active:
+            sig = (tuple(p.shape), p.dtype, p.device)
+            by_sig.setdefault(sig, []).append(p)
+        buckets = list(by_sig.values())
+        self._shape_buckets_cache[group_idx] = (key, buckets)
+        return buckets
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -163,58 +180,135 @@ class BatchedExpertMuon(torch.optim.Optimizer):
         rank = dist.get_rank() if use_shard else 0
         world = dist.get_world_size() if use_shard else 1
 
-        for group in self.param_groups:
+        pending_gathers = []
+
+        for g_idx, group in enumerate(self.param_groups):
             lr = group["lr"]
             beta = group["momentum"]
             wd = group["weight_decay"]
             ns_steps = group["ns_steps"]
-            for p in group["params"]:
-                if p.grad is None:
-                    continue
-                g = p.grad
-                scale = 0.2 * math.sqrt(max(p.size(-2), p.size(-1)))
-                state = self.state[p]
+            buckets = self._get_buckets(g_idx, group["params"])
 
-                if use_shard and p.ndim == 3 and (p.size(0) % world == 0):
-                    chunk = p.size(0) // world
+            for plist in buckets:
+                p0 = plist[0]
+                L = len(plist)
+                scale = 0.2 * math.sqrt(max(p0.size(-2), p0.size(-1)))
+
+                # Case A: 3D expert tensors [N_exp, M, K] sharded along N_exp across DP ranks, stacked across L layers
+                if p0.ndim == 3 and use_shard and (p0.size(0) % world == 0):
+                    n_exp, m_dim, k_dim = p0.shape
+                    chunk = n_exp // world
                     s0, s1 = rank * chunk, (rank + 1) * chunk
-                    g_loc = g[s0:s1]
-                    p_loc = p.data[s0:s1]
-                    if "momentum_buffer" not in state:
-                        state["momentum_buffer"] = torch.zeros_like(g_loc)
-                    buf = state["momentum_buffer"]
-                    buf.lerp_(g_loc, 1.0 - beta)
-                    upd = g_loc.lerp(buf, beta)
-                    orth = _zeropower_via_newtonschulz5(upd, steps=ns_steps)
+                    st0 = self.state[p0]
+                    if "_stacked_buf" not in st0 or st0["_stacked_buf"].shape != (L, chunk, m_dim, k_dim):
+                        sbuf = torch.zeros((L, chunk, m_dim, k_dim), dtype=p0.dtype, device=p0.device)
+                        st0["_stacked_buf"] = sbuf
+                        for i, p in enumerate(plist):
+                            self.state[p]["momentum_buffer"] = sbuf[i]
+                    sbuf = st0["_stacked_buf"]
+
+                    g_stack = torch.stack([p.grad[s0:s1] for p in plist], dim=0)
+                    sbuf.lerp_(g_stack, 1.0 - beta)
+                    upd = g_stack.lerp_(sbuf, beta)
+                    orth = _zeropower_via_newtonschulz5(upd.flatten(0, 1), steps=ns_steps).view(L, chunk, m_dim, k_dim)
+
+                    p_stack = torch.stack([p.data[s0:s1] for p in plist], dim=0)
                     if wd > 0.0:
-                        p_loc.mul_(1.0 - lr * wd)
-                    p_loc.add_(orth, alpha=-(lr * scale))
-                    dist.all_gather_into_tensor(p.data, p_loc.contiguous())
+                        p_stack.mul_(1.0 - lr * wd)
+                    p_stack.add_(orth, alpha=-(lr * scale))
+
+                    gathered = torch.empty((world, L, chunk, m_dim, k_dim), dtype=p0.dtype, device=p0.device)
+                    work = dist.all_gather_into_tensor(gathered, p_stack.contiguous(), async_op=True)
+                    pending_gathers.append(("3d", work, plist, gathered, n_exp, m_dim, k_dim))
+
+                # Case B: 2D matrices [M, K] with L % world == 0 sharded across layers across DP ranks
+                elif p0.ndim == 2 and use_shard and L >= world and (L % world == 0):
+                    m_dim, k_dim = p0.shape
+                    l_chunk = L // world
+                    l0, l1 = rank * l_chunk, (rank + 1) * l_chunk
+                    my_ps = plist[l0:l1]
+                    st0 = self.state[p0]
+                    if "_stacked_buf_2d" not in st0 or st0["_stacked_buf_2d"].shape != (l_chunk, m_dim, k_dim):
+                        sbuf = torch.zeros((l_chunk, m_dim, k_dim), dtype=p0.dtype, device=p0.device)
+                        st0["_stacked_buf_2d"] = sbuf
+                        for i, p in enumerate(my_ps):
+                            self.state[p]["momentum_buffer"] = sbuf[i]
+                    sbuf = st0["_stacked_buf_2d"]
+
+                    g_stack = torch.stack([p.grad for p in my_ps], dim=0)
+                    sbuf.lerp_(g_stack, 1.0 - beta)
+                    upd = g_stack.lerp_(sbuf, beta)
+                    orth = _zeropower_via_newtonschulz5(upd, steps=ns_steps)
+
+                    p_stack = torch.stack([p.data for p in my_ps], dim=0)
+                    if wd > 0.0:
+                        p_stack.mul_(1.0 - lr * wd)
+                    p_stack.add_(orth, alpha=-(lr * scale))
+
+                    gathered = torch.empty((L, m_dim, k_dim), dtype=p0.dtype, device=p0.device)
+                    work = dist.all_gather_into_tensor(gathered, p_stack.contiguous(), async_op=True)
+                    pending_gathers.append(("2d", work, plist, gathered, 0, m_dim, k_dim))
+
+                # Case C: Single-GPU or non-divisible parameter count (still batch L tensors into 1 Newton-Schulz!)
+                elif L > 1 and p0.ndim in (2, 3):
+                    st0 = self.state[p0]
+                    bshape = (L, *p0.shape)
+                    if "_stacked_buf_loc" not in st0 or st0["_stacked_buf_loc"].shape != bshape:
+                        sbuf = torch.zeros(bshape, dtype=p0.dtype, device=p0.device)
+                        st0["_stacked_buf_loc"] = sbuf
+                        for i, p in enumerate(plist):
+                            self.state[p]["momentum_buffer"] = sbuf[i]
+                    sbuf = st0["_stacked_buf_loc"]
+                    g_stack = torch.stack([p.grad for p in plist], dim=0)
+                    sbuf.lerp_(g_stack, 1.0 - beta)
+                    upd = g_stack.lerp_(sbuf, beta)
+                    flat_upd = upd.flatten(0, 1) if p0.ndim == 3 else upd
+                    orth = _zeropower_via_newtonschulz5(flat_upd, steps=ns_steps).view(bshape)
+                    for i, p in enumerate(plist):
+                        if wd > 0.0:
+                            p.data.mul_(1.0 - lr * wd)
+                        p.data.add_(orth[i], alpha=-(lr * scale))
                 else:
-                    if "momentum_buffer" not in state:
-                        state["momentum_buffer"] = torch.zeros_like(g)
-                    buf = state["momentum_buffer"]
-                    buf.lerp_(g, 1.0 - beta)
-                    upd = g.lerp(buf, beta)
-                    orth = _zeropower_via_newtonschulz5(upd, steps=ns_steps)
-                    if wd > 0.0:
-                        p.mul_(1.0 - lr * wd)
-                    p.add_(orth, alpha=-(lr * scale))
+                    for p in plist:
+                        g = p.grad
+                        state = self.state[p]
+                        if "momentum_buffer" not in state:
+                            state["momentum_buffer"] = torch.zeros_like(g)
+                        buf = state["momentum_buffer"]
+                        buf.lerp_(g, 1.0 - beta)
+                        upd = g.lerp(buf, beta)
+                        orth = _zeropower_via_newtonschulz5(upd, steps=ns_steps)
+                        if wd > 0.0:
+                            p.data.mul_(1.0 - lr * wd)
+                        p.data.add_(orth, alpha=-(lr * scale))
+
+        for kind, work, plist, gathered, n_exp, m_dim, k_dim in pending_gathers:
+            work.wait()
+            if kind == "3d":
+                # gathered: [world, L, chunk, M, K] -> [L, N_exp, M, K]
+                merged = gathered.transpose(0, 1).reshape(len(plist), n_exp, m_dim, k_dim)
+                for i, p in enumerate(plist):
+                    p.data.copy_(merged[i])
+            else:
+                for i, p in enumerate(plist):
+                    p.data.copy_(gathered[i])
+
         return loss
 
 
 def build_hybrid_muon_adamw(model: LatentMoEHDM, args):
     """
     Splits parameters into:
-      1. PyTorch `torch.optim.Muon` (with `adjust_lr_fn="match_rms_adamw"`) for all 2D hidden matrices
-      2. `BatchedExpertMuon` for packed 3D routed expert tensors `[N, out, in]`
-      3. `torch.optim.AdamW` for 1D/AdaLN/router/out_proj/RoPE parameters
+      1. Stacked DP-Sharded `BatchedExpertMuon` for all 2D hidden matrices
+      2. Stacked DP-Sharded `BatchedExpertMuon` for packed 3D routed expert tensors `[N, out, in]`
+      3. Fused `torch.optim.AdamW` for 1D/AdaLN/router/out_proj/RoPE parameters
     """
     muon_2d = []
     expert_3d = []
     adamw_decay = []
     adamw_nodecay = []
     router_params = []
+    use_cuda = next(model.parameters()).is_cuda
 
     for name, p in model.named_parameters():
         if not p.requires_grad:
@@ -233,28 +327,18 @@ def build_hybrid_muon_adamw(model: LatentMoEHDM, args):
     muon_wd = 0.0 if getattr(args, "edm2_mp", False) else args.muon_wd
     optimizers = []
 
-    # 1. PyTorch built-in Muon (or BatchedExpertMuon fallback if torch.optim.Muon is absent)
-    if hasattr(torch.optim, "Muon"):
-        opt_muon_2d = torch.optim.Muon(
-            muon_2d,
-            lr=args.muon_lr,
-            weight_decay=muon_wd,
-            momentum=0.95,
-            nesterov=True,
-            adjust_lr_fn="match_rms_adamw",
-        )
-    else:
-        opt_muon_2d = BatchedExpertMuon(
-            muon_2d, lr=args.muon_lr, momentum=0.95, weight_decay=muon_wd
-        )
+    # 1. Stacked & DP-sharded 2D Muon
+    opt_muon_2d = BatchedExpertMuon(
+        muon_2d, lr=args.muon_lr, momentum=0.95, weight_decay=muon_wd
+    )
     optimizers.append(("muon2d", opt_muon_2d, args.muon_lr))
 
-    # 2. Batched 3D Expert Muon
+    # 2. Stacked & DP-sharded 3D Expert Muon
     exp_lr = args.muon_lr * args.expert_lr_mult
     opt_exp_3d = BatchedExpertMuon(expert_3d, lr=exp_lr, momentum=0.95, weight_decay=muon_wd)
     optimizers.append(("muon3d", opt_exp_3d, exp_lr))
 
-    # 3. AdamW for 1D, AdaLN-Single, out_proj, RoPE, and FP32 router
+    # 3. Fused AdamW for 1D, AdaLN-Single, out_proj, RoPE, and FP32 router
     opt_adamw = torch.optim.AdamW(
         [
             {"params": adamw_decay, "lr": args.adamw_lr, "weight_decay": args.weight_decay},
@@ -262,6 +346,7 @@ def build_hybrid_muon_adamw(model: LatentMoEHDM, args):
             {"params": router_params, "lr": args.router_lr, "weight_decay": 0.0},
         ],
         betas=(0.9, 0.95),
+        fused=use_cuda,
     )
     optimizers.append(("adamw", opt_adamw, None))
     return optimizers
@@ -334,7 +419,78 @@ def collate_fn(batch):
     return torch.stack(zs, dim=0), torch.stack(pms, dim=0), torch.tensor(ars, dtype=torch.float32), list(caps)
 
 
+class TokenizingCollator:
+    """Runs HuggingFace tokenization inside DataLoader worker processes so tensors arrive pre-pinned on CPU."""
+
+    def __init__(self, tokenizer, max_len: int, pad_mult: int = 0):
+        self.tokenizer = tokenizer
+        self.max_len = int(max_len)
+        self.pad_kw = {"pad_to_multiple_of": int(pad_mult)} if pad_mult > 0 else {}
+
+    def __call__(self, batch):
+        zs, pms, ars, caps = zip(*batch)
+        z_b = torch.stack(zs, dim=0)
+        pm_b = torch.stack(pms, dim=0)
+        ar_b = torch.tensor(ars, dtype=torch.float32)
+        non_empty_idx = [i for i, t in enumerate(caps) if t]
+        if not non_empty_idx:
+            return z_b, pm_b, ar_b, torch.empty((0, 0), dtype=torch.long), torch.empty((0, 0), dtype=torch.long), torch.empty((0,), dtype=torch.long)
+        ne_texts = [caps[i] for i in non_empty_idx]
+        toks = self.tokenizer(
+            ne_texts,
+            padding=True,
+            truncation=True,
+            max_length=self.max_len,
+            return_tensors="pt",
+            **self.pad_kw,
+        )
+        idx_t = torch.tensor(non_empty_idx, dtype=torch.long)
+        return z_b, pm_b, ar_b, toks["input_ids"], toks["attention_mask"], idx_t
+
+
 _EMPTY_EMB_CACHE: dict[tuple[int, int, str, torch.dtype], torch.Tensor] = {}
+
+
+@torch.no_grad()
+def encode_hdm_tokens(
+    pad_token_id: int,
+    te: MultiLayerTextEncoder,
+    batch_size: int,
+    input_ids: torch.Tensor,
+    attention_mask: torch.Tensor,
+    non_empty_idx: torch.Tensor,
+    device: torch.device,
+    amp_dtype: torch.dtype,
+    out_dim: int,
+) -> torch.Tensor:
+    n_ne = int(non_empty_idx.numel())
+    if n_ne == 0 or int(input_ids.size(1)) == 0:
+        return torch.zeros((batch_size, 8, out_dim), device=device, dtype=amp_dtype)
+
+    ids_gpu = input_ids.to(device, non_blocking=True)
+    mask_gpu = attention_mask.to(device, non_blocking=True)
+    with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+        emb_ne = te(ids_gpu, mask_gpu).to(amp_dtype)
+
+    if n_ne == batch_size:
+        return emb_ne
+
+    seq_len = int(ids_gpu.size(1))
+    cache_key = (id(te), seq_len, str(device), amp_dtype)
+    empty_emb = _EMPTY_EMB_CACHE.get(cache_key)
+    if empty_emb is None:
+        e_ids = torch.full((1, seq_len), pad_token_id, device=device, dtype=torch.long)
+        e_mask = torch.zeros((1, seq_len), device=device, dtype=torch.long)
+        with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+            empty_emb = te(e_ids, e_mask).to(amp_dtype)
+        if len(_EMPTY_EMB_CACHE) > 256:
+            _EMPTY_EMB_CACHE.clear()
+        _EMPTY_EMB_CACHE[cache_key] = empty_emb
+
+    out = empty_emb.expand(batch_size, -1, -1).clone()
+    idx_gpu = non_empty_idx.to(device, non_blocking=True)
+    out.index_copy_(0, idx_gpu, emb_ne)
+    return out
 
 
 @torch.no_grad()
@@ -581,7 +737,9 @@ def main():
     random.seed(args.seed + rank)
 
     # 1. Load 3-scale Qwen3-0.6B TE
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     tokenizer = AutoTokenizer.from_pretrained(args.te_repo, token=hf_token)
+    pad_token_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
     qwen = AutoModel.from_pretrained(args.te_repo, torch_dtype=amp_dtype, token=hf_token).to(device).eval()
     qwen.requires_grad_(False)
     te_layers = parse_te_layers(args.te_layers, int(qwen.config.num_hidden_layers))
@@ -657,9 +815,12 @@ def main():
         else:
             ema_sd = {k: v.detach().float().cpu().clone() for k, v in raw_model.state_dict().items() if v.is_floating_point()}
 
-    # 4. DataLoader
+    # 4. DataLoader (tokenize inside background worker processes when txt_bucket_pool <= 1)
+    use_worker_tok = args.txt_bucket_pool <= 1
+    pad_mult = 16 if args.txt_bucket_pool > 1 else 0
     dataset = PrecachedFlux2Dataset(args.cache_dir, crop_lat_size=args.crop_lat_size, tag_dropout=args.tag_dropout, cfg_drop_prob=args.cfg_drop_prob, seed=args.seed + start_step)
-    loader = DataLoader(dataset, batch_size=args.batch_size, num_workers=args.num_workers, collate_fn=collate_fn, pin_memory=(device.type == "cuda"), persistent_workers=(args.num_workers > 0))
+    active_collate = TokenizingCollator(tokenizer, args.max_txt_len, pad_mult=pad_mult) if use_worker_tok else collate_fn
+    loader = DataLoader(dataset, batch_size=args.batch_size, num_workers=args.num_workers, collate_fn=active_collate, pin_memory=(device.type == "cuda"), persistent_workers=(args.num_workers > 0))
     data_iter = iter(loader)
     val_prompts = load_val_prompts(args.val_prompts_file, num_prompts=args.val_num_prompts)
 
@@ -674,16 +835,16 @@ def main():
     if is_ddp:
         dist.barrier()
 
-    # 5. Training Loop
+    # 5. Training Loop (zero per-microbatch / per-step CPU-GPU .item() sync stalls)
     model.train()
     last_val_t = time.time()
     last_save_t = time.time()
     t_log = time.time()
-    loss_acc = 0.0
+    loss_acc_gpu = torch.zeros((), device=device, dtype=torch.float32)
     log_n = 0
 
     def _next_microbatch(queue: list):
-        if args.txt_bucket_pool <= 1:
+        if use_worker_tok:
             return next(data_iter)
         if not queue:
             zs_l, pms_l, ars_l, caps_l = [], [], [], []
@@ -708,9 +869,10 @@ def main():
         return queue.pop()
 
     mb_queue: list = []
-    pad_mult = 16 if args.txt_bucket_pool > 1 else 0
+    inv_ga = 1.0 / float(args.grad_accum)
 
     for step in range(start_step + 1, args.steps + 1):
+        is_log_step = (step % args.log_every == 0) or (step == start_step + 1) or (step == args.steps)
         mult = lr_mult(step - 1, args.warmup_steps, args.steps, args.min_lr_ratio, args.lr_schedule)
         for name, opt, base_lr in opts:
             if base_lr is not None:
@@ -721,13 +883,22 @@ def main():
                     pg["lr"] = blr * mult
             opt.zero_grad(set_to_none=True)
 
-        step_loss = 0.0
         for micro in range(args.grad_accum):
-            z0, pos_map, log_ar, caps = _next_microbatch(mb_queue)
-            z0 = z0.to(device, dtype=torch.float32, non_blocking=True)
-            pos_map = pos_map.to(device, non_blocking=True)
-            log_ar = log_ar.to(device, non_blocking=True)
-            ctx = encode_hdm_text(tokenizer, te, caps, device, amp_dtype, args.max_txt_len, ctx_dim, pad_mult=pad_mult)
+            if args.logit_qb and args.grad_accum > 1:
+                raw_model.set_record_qb(micro == args.grad_accum - 1)
+            batch_item = _next_microbatch(mb_queue)
+            if use_worker_tok:
+                z0, pos_map, log_ar, input_ids, attention_mask, non_empty_idx = batch_item
+                z0 = z0.to(device, dtype=torch.float32, non_blocking=True)
+                pos_map = pos_map.to(device, non_blocking=True)
+                log_ar = log_ar.to(device, non_blocking=True)
+                ctx = encode_hdm_tokens(pad_token_id, te, z0.size(0), input_ids, attention_mask, non_empty_idx, device, amp_dtype, ctx_dim)
+            else:
+                z0, pos_map, log_ar, caps = batch_item
+                z0 = z0.to(device, dtype=torch.float32, non_blocking=True)
+                pos_map = pos_map.to(device, non_blocking=True)
+                log_ar = log_ar.to(device, non_blocking=True)
+                ctx = encode_hdm_text(tokenizer, te, caps, device, amp_dtype, args.max_txt_len, ctx_dim, pad_mult=pad_mult)
 
             noise = torch.randn_like(z0)
             t = sample_timesteps(z0.size(0), step, args.steps, args.timestep_schedule, device, moss_phase=args.moss_phase)
@@ -739,10 +910,10 @@ def main():
                 with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
                     v_pred = model(z_t.to(amp_dtype), t.view(-1), ctx=ctx, pos_map=pos_map, addon_info=log_ar)
                     loss = F.mse_loss(v_pred.float(), v_target)
-                (loss / float(args.grad_accum)).backward()
-            step_loss += float(loss.detach().item()) / float(args.grad_accum)
+                (loss * inv_ga).backward()
+            loss_acc_gpu.add_(loss.detach() * inv_ga)
 
-        gn = float(torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm).item())
+        gn_t = torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
         for _, opt, _ in opts:
             opt.step()
         if args.edm2_mp:
@@ -750,20 +921,20 @@ def main():
 
         # Aux-loss-free expert_bias update (decay gamma to 0 during final 10% of training)
         gamma = args.bias_gamma if step < int(0.9 * args.steps) else args.bias_gamma * max(0.0, 1.0 - (step - 0.9 * args.steps) / (0.1 * args.steps))
-        moe_stats = raw_model.update_expert_biases(gamma=gamma, distributed=is_ddp)
+        moe_stats = raw_model.update_expert_biases(gamma=gamma, distributed=is_ddp, log_stats=is_log_step)
 
         if rank == 0 and ema_sd is not None and step >= args.ema_start_step:
             for k, v in raw_model.state_dict().items():
                 if k in ema_sd and v.is_floating_point():
                     ema_sd[k].mul_(args.ema_decay).add_(v.detach().float().cpu(), alpha=1.0 - args.ema_decay)
 
-        loss_acc += step_loss
         log_n += 1
 
-        if rank == 0 and (step % args.log_every == 0 or step == start_step + 1):
+        if rank == 0 and is_log_step:
             dt = max(1e-3, time.time() - t_log)
             sps = log_n / dt
-            avg_l = loss_acc / log_n
+            avg_l = float((loss_acc_gpu / float(log_n)).item())
+            gn = float(gn_t.item())
             peak_gb = (torch.cuda.max_memory_allocated(device) / 1e9) if device.type == "cuda" else 0.0
             m2m = moe_stats.get("moe/max_to_mean_load", 0.0)
             dead = moe_stats.get("moe/dead_experts_avg", 0.0)
@@ -774,30 +945,34 @@ def main():
             )
             if wandb_run is not None:
                 wandb_run.log({"train/loss": avg_l, "train/gn": gn, "train/lr_mult": mult, **moe_stats}, step=step)
-            loss_acc = 0.0
+            loss_acc_gpu.zero_()
             log_n = 0
             t_log = time.time()
+        elif is_log_step:
+            loss_acc_gpu.zero_()
+            log_n = 0
 
-        now = time.time()
-        do_val = 1 if (rank == 0 and args.val_every_mins > 0 and (now - last_val_t) >= args.val_every_mins * 60.0) else 0
-        do_save = 1 if (rank == 0 and args.save_every_mins > 0 and (now - last_save_t) >= args.save_every_mins * 60.0) else 0
-        if is_ddp:
-            flags = torch.tensor([do_val, do_save], device=device, dtype=torch.int32)
-            dist.broadcast(flags, src=0)
-            do_val, do_save = int(flags[0].item()), int(flags[1].item())
+        if is_log_step:
+            now = time.time()
+            do_val = 1 if (rank == 0 and args.val_every_mins > 0 and (now - last_val_t) >= args.val_every_mins * 60.0) else 0
+            do_save = 1 if (rank == 0 and args.save_every_mins > 0 and (now - last_save_t) >= args.save_every_mins * 60.0) else 0
+            if is_ddp:
+                flags = torch.tensor([do_val, do_save], device=device, dtype=torch.int32)
+                dist.broadcast(flags, src=0)
+                do_val, do_save = int(flags[0].item()), int(flags[1].item())
 
-        if do_save:
-            if rank == 0:
-                save_checkpoint(raw_model, ema_sd, out_dir, step, save_dtype, args.keep_last_n)
-                last_save_t = time.time()
-            if is_ddp:
-                dist.barrier()
-        if do_val:
-            if rank == 0:
-                run_validation(raw_model, ema_sd, te, tokenizer, val_prompts, args, out_dir, step, device, amp_dtype, ctx_dim, hf_token, wandb_run)
-                last_val_t = time.time()
-            if is_ddp:
-                dist.barrier()
+            if do_save:
+                if rank == 0:
+                    save_checkpoint(raw_model, ema_sd, out_dir, step, save_dtype, args.keep_last_n)
+                    last_save_t = time.time()
+                if is_ddp:
+                    dist.barrier()
+            if do_val:
+                if rank == 0:
+                    run_validation(raw_model, ema_sd, te, tokenizer, val_prompts, args, out_dir, step, device, amp_dtype, ctx_dim, hf_token, wandb_run)
+                    last_val_t = time.time()
+                if is_ddp:
+                    dist.barrier()
 
     if rank == 0:
         save_checkpoint(raw_model, ema_sd, out_dir, args.steps, save_dtype, args.keep_last_n)
