@@ -282,6 +282,7 @@ class LatentMoEFFN(nn.Module):
             self.register_buffer("bucket_counts", torch.zeros(3, n_exp, dtype=torch.long), persistent=False)
             self.register_buffer("qb_hist", torch.zeros(n_exp, self.qb_hist_bins, dtype=torch.int32), persistent=False)
             self.register_buffer("qb_hist_n", torch.zeros(1, dtype=torch.int64), persistent=False)
+            self.register_buffer("qb_k_sum", torch.zeros(1, dtype=torch.int64), persistent=False)
             self.register_buffer("_exp_bin_offset", torch.arange(n_exp, dtype=torch.long).unsqueeze(0) * self.qb_hist_bins, persistent=False)
 
             # Latent projections for routed path
@@ -312,6 +313,7 @@ class LatentMoEFFN(nn.Module):
         topk_idx: torch.Tensor,
         t_scalar: torch.Tensor | None,
         counts: torch.Tensor | None = None,
+        top_k: int | None = None,
     ):
         n_exp = self.num_routed_experts
         if counts is None:
@@ -333,7 +335,7 @@ class LatentMoEFFN(nn.Module):
                 log_2d = log_2d[sub_idx]
                 sel_2d = sel_2d[sub_idx]
 
-            k = self.top_k
+            k = self.top_k if top_k is None else int(top_k)
             top_vals = torch.topk(sel_2d, k=k + 1, dim=-1).values  # [S, K+1]
             tau_k = top_vals[:, k - 1 : k]  # threshold for non-selected experts
             tau_kp1 = top_vals[:, k : k + 1]  # threshold for selected experts
@@ -348,21 +350,29 @@ class LatentMoEFFN(nn.Module):
             flat_bin = (self._exp_bin_offset + bin_idx).reshape(-1)
             self.qb_hist.view(-1).scatter_add_(0, flat_bin, torch.ones_like(flat_bin, dtype=torch.int32))
             self.qb_hist_n.add_(margins.size(0))
+            self.qb_k_sum.add_(margins.size(0) * k)
             self._has_qb_obs = True
 
-    def route(self, h: torch.Tensor, t_scalar: torch.Tensor | None = None, record_stats: bool = True):
+    def route(
+        self,
+        h: torch.Tensor,
+        t_scalar: torch.Tensor | None = None,
+        record_stats: bool = True,
+        top_k: int | None = None,
+    ):
+        k_act = self.top_k if top_k is None else int(top_k)
         logits = F.linear(h.float(), self.router_weight.float())  # [B, T, N]
         scores = torch.sigmoid(logits)
         if self.use_logit_qb:
             sel_scores = logits + self.expert_bias[None, None, :]
         else:
             sel_scores = scores + self.expert_bias[None, None, :]
-        topk_idx = torch.topk(sel_scores, k=self.top_k, dim=-1).indices  # [B, T, K]
+        topk_idx = torch.topk(sel_scores, k=k_act, dim=-1).indices  # [B, T, K]
         weights = scores.gather(-1, topk_idx)
         weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-6)
 
         if self.training and record_stats:
-            self._record_routing_stats(logits, sel_scores, topk_idx, t_scalar)
+            self._record_routing_stats(logits, sel_scores, topk_idx, t_scalar, top_k=k_act)
         return topk_idx, weights.to(h.dtype), logits, sel_scores
 
     @torch.compiler.disable
@@ -373,13 +383,15 @@ class LatentMoEFFN(nn.Module):
         sorted_tok: torch.Tensor,
         order: torch.Tensor,
         counts: torch.Tensor,
+        top_k: int | None = None,
     ) -> torch.Tensor:
+        k_act = self.top_k if top_k is None else int(top_k)
         n_exp_tok = order.numel()
         inv_order = torch.empty(n_exp_tok, device=z.device, dtype=torch.int32)
         inv_order[order] = torch.arange(n_exp_tok, device=z.device, dtype=torch.int32)
-        inv_order_2d = inv_order.view(z.size(0), self.top_k)
+        inv_order_2d = inv_order.view(z.size(0), k_act)
 
-        z_sorted = _triton_moe_permute(z, sorted_tok, inv_order_2d, self.top_k)
+        z_sorted = _triton_moe_permute(z, sorted_tok, inv_order_2d, k_act)
         offs = counts.cumsum(0, dtype=torch.int32)
         w1 = self.w_gate_up if self.w_gate_up.dtype == z_sorted.dtype else self.w_gate_up.to(z_sorted.dtype)
         w2 = self.w_down_exp if self.w_down_exp.dtype == z_sorted.dtype else self.w_down_exp.to(z_sorted.dtype)
@@ -404,13 +416,21 @@ class LatentMoEFFN(nn.Module):
         h_e = (F.silu(g_e) * u_e).contiguous()
         return F.grouped_mm(h_e, w2.transpose(-1, -2), offs=offs)
 
-    def forward(self, h: torch.Tensor, t_scalar: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(
+        self,
+        h: torch.Tensor,
+        t_scalar: torch.Tensor | None = None,
+        top_k: int | None = None,
+    ) -> torch.Tensor:
         y_shared = self._compute_shared(h)
         if self.num_routed_experts == 0:
             return y_shared
         b, seq_len, _ = h.shape
+        k_act = self.top_k if top_k is None else int(top_k)
 
-        topk_idx, weights, logits, sel_scores = self.route(h, t_scalar=t_scalar, record_stats=False)  # [B, T, K]
+        topk_idx, weights, logits, sel_scores = self.route(
+            h, t_scalar=t_scalar, record_stats=False, top_k=k_act
+        )  # [B, T, K]
         z = self.w_down(h).reshape(b * seq_len, self.latent_dim)  # [M, ell]
 
         # Token-sorted expert dispatch (int32 indices halve radix-sort bandwidth; zero-sync scatter_add_ counts)
@@ -418,7 +438,7 @@ class LatentMoEFFN(nn.Module):
         flat_tok = (
             torch.arange(b * seq_len, device=h.device, dtype=torch.int32)
             .unsqueeze(1)
-            .expand(-1, self.top_k)
+            .expand(-1, k_act)
             .reshape(-1)
         )
 
@@ -432,10 +452,12 @@ class LatentMoEFFN(nn.Module):
             counts = torch.zeros(self.num_routed_experts, device=h.device, dtype=torch.int64)
             counts.scatter_add_(0, flat_exp_i64, torch.ones_like(flat_exp_i64))
         if self.training:
-            self._record_routing_stats(logits, sel_scores, topk_idx, t_scalar, counts=counts)
+            self._record_routing_stats(logits, sel_scores, topk_idx, t_scalar, counts=counts, top_k=k_act)
 
         if _triton_grouped_linear is not None and z.is_cuda:
-            z_out = self._run_triton_moe(z, weights.reshape(b * seq_len, self.top_k), sorted_tok, order, counts)
+            z_out = self._run_triton_moe(
+                z, weights.reshape(b * seq_len, k_act), sorted_tok, order, counts, top_k=k_act
+            )
         else:
             sorted_w = weights.reshape(-1, 1)[order]
             z_sorted = z[sorted_tok].contiguous()
@@ -502,6 +524,7 @@ class LatentMoEDiTBlock(nn.Module):
         pos_map: torch.Tensor,
         t_txt: int | None = None,
         t_scalar: torch.Tensor | None = None,
+        top_k: int | None = None,
     ) -> torch.Tensor:
         d = h.size(-1)
         per_token = isinstance(global_mod, tuple) or global_mod.ndim == 4  # Patch Forcing per-token mod
@@ -515,7 +538,7 @@ class LatentMoEDiTBlock(nn.Module):
                 h = self._fused_gated_residual_pt(h, attn_out, m2, tbl[2])
 
                 h_mlp_in = self._fused_adaln_rmsnorm_pt(h, m4, m3, tbl[4], tbl[3])
-                mlp_out = self.moe(h_mlp_in, t_scalar=t_scalar)
+                mlp_out = self.moe(h_mlp_in, t_scalar=t_scalar, top_k=top_k)
                 h = self._fused_gated_residual_pt(h, mlp_out, m5, tbl[5])
                 return h
 
@@ -533,7 +556,7 @@ class LatentMoEDiTBlock(nn.Module):
 
             h_norm2 = F.rms_norm(h.float(), (d,), eps=1e-6)
             h_mlp_in = (h_norm2 * (1.0 + scale_mlp) + shift_mlp).to(h.dtype)
-            mlp_out = self.moe(h_mlp_in, t_scalar=t_scalar)
+            mlp_out = self.moe(h_mlp_in, t_scalar=t_scalar, top_k=top_k)
             h = (h.float() + gate_mlp * mlp_out.float()).to(h.dtype)
             return h
 
@@ -551,7 +574,7 @@ class LatentMoEDiTBlock(nn.Module):
 
             h_norm2 = F.rms_norm(h.float(), (d,), eps=1e-6)
             h_mlp_in = (h_norm2 * (1.0 + torch.tanh(scale_mlp)[:, None, :]) + torch.tanh(shift_mlp)[:, None, :]).to(h.dtype)
-            mlp_out = self.moe(h_mlp_in, t_scalar=t_scalar)
+            mlp_out = self.moe(h_mlp_in, t_scalar=t_scalar, top_k=top_k)
             mlp_norm = F.rms_norm(mlp_out.float(), (d,), eps=1e-6)
             t_mlp = torch.sigmoid(gate_mlp - 2.0)[:, None, :]
             h = (((1.0 - t_mlp) * h.float() + t_mlp * mlp_norm) * torch.rsqrt((1.0 - t_mlp).square() + t_mlp.square() + 1e-8)).to(h.dtype)
@@ -563,7 +586,7 @@ class LatentMoEDiTBlock(nn.Module):
             h = self._fused_gated_residual(h, attn_out, gate_msa)
 
             h_mlp_in = self._fused_adaln_rmsnorm(h, scale_mlp, shift_mlp)
-            mlp_out = self.moe(h_mlp_in, t_scalar=t_scalar)
+            mlp_out = self.moe(h_mlp_in, t_scalar=t_scalar, top_k=top_k)
             h = self._fused_gated_residual(h, mlp_out, gate_mlp)
             return h
 
@@ -574,7 +597,7 @@ class LatentMoEDiTBlock(nn.Module):
 
         h_norm2 = F.rms_norm(h.float(), (d,), eps=1e-6)
         h_mlp_in = (h_norm2 * (1.0 + scale_mlp[:, None, :]) + shift_mlp[:, None, :]).to(h.dtype)
-        mlp_out = self.moe(h_mlp_in, t_scalar=t_scalar)
+        mlp_out = self.moe(h_mlp_in, t_scalar=t_scalar, top_k=top_k)
         h = (h.float() + gate_mlp[:, None, :] * mlp_out.float()).to(h.dtype)
         return h
 
@@ -711,6 +734,7 @@ class LatentMoEHDM(nn.Module):
         addon_info: torch.Tensor | None = None,
         tread_rate: float | None = None,
         return_logvar: bool = False,
+        top_k: int | None = None,
     ):
         b = x.size(0)
         vis_tok, gh, gw = self._patchify(x)
@@ -778,9 +802,9 @@ class LatentMoEHDM(nn.Module):
                     cur_mod = torch.cat([mod_txt, mod_vis_keep], dim=2).contiguous().unbind(dim=0)
 
             if self.grad_ckpt and self.training:
-                h = checkpoint(blk, h, cur_mod, cur_pos, None, t_for_routing, use_reentrant=False)
+                h = checkpoint(blk, h, cur_mod, cur_pos, None, t_for_routing, top_k, use_reentrant=False)
             else:
-                h = blk(h, cur_mod, cur_pos, None, t_scalar=t_for_routing)
+                h = blk(h, cur_mod, cur_pos, None, t_scalar=t_for_routing, top_k=top_k)
 
             if do_tread and i == self.cfg.tread_end - 1:
                 h_txt_out, h_vis_out = h[:, :t_txt, :], h[:, t_txt:, :]
@@ -830,6 +854,7 @@ class LatentMoEHDM(nn.Module):
                 blk.moe.step_counts.zero_()
                 blk.moe.qb_hist.zero_()
                 blk.moe.qb_hist_n.zero_()
+                blk.moe.qb_k_sum.zero_()
                 blk.moe._has_qb_obs = False
             return {}
 
@@ -842,16 +867,18 @@ class LatentMoEHDM(nn.Module):
         if self.cfg.use_logit_qb and orig_blocks[0].moe._has_qb_obs:
             hist_stack = torch.stack([blk.moe.qb_hist for blk in orig_blocks], dim=0)  # [L, N, B]
             tot_n = torch.stack([blk.moe.qb_hist_n for blk in orig_blocks], dim=0).unsqueeze(-1)  # [L, 1, 1]
+            tot_k = torch.stack([blk.moe.qb_k_sum for blk in orig_blocks], dim=0).unsqueeze(-1)  # [L, 1, 1]
             if distributed and torch.distributed.is_initialized():
                 torch.distributed.all_reduce(hist_stack, op=torch.distributed.ReduceOp.SUM)
                 torch.distributed.all_reduce(tot_n, op=torch.distributed.ReduceOp.SUM)
+                torch.distributed.all_reduce(tot_k, op=torch.distributed.ReduceOp.SUM)
             cdf = hist_stack.float().cumsum(dim=-1) / tot_n.float().clamp_min(1.0)
-            n_exp = self.cfg.num_routed_experts
-            q_uniform = float(self.cfg.top_k) / float(n_exp)
-            q_min = max(1e-4, min(0.99, q_uniform * float(self.cfg.qb_low_mult)))
-            q_max = max(q_min, min(0.99, q_uniform * float(self.cfg.qb_high_mult)))
-            idx_low = (cdf >= (1.0 - q_min)).to(torch.int32).argmax(dim=-1)
-            idx_high = (cdf >= (1.0 - q_max)).to(torch.int32).argmax(dim=-1)
+            n_exp = float(self.cfg.num_routed_experts)
+            q_uniform = (tot_k.float() / (tot_n.float().clamp_min(1.0) * n_exp)).squeeze(-1)  # [L, 1]
+            q_min = (q_uniform * float(self.cfg.qb_low_mult)).clamp(1e-4, 0.99)
+            q_max = torch.maximum(q_min, (q_uniform * float(self.cfg.qb_high_mult)).clamp(1e-4, 0.99))
+            idx_low = (cdf >= (1.0 - q_min.unsqueeze(-1))).to(torch.int32).argmax(dim=-1)
+            idx_high = (cdf >= (1.0 - q_max.unsqueeze(-1))).to(torch.int32).argmax(dim=-1)
             h_min = float(self.cfg.qb_hist_min)
             bw = (float(self.cfg.qb_hist_max) - h_min) / float(self.cfg.qb_hist_bins)
             b_low = -(h_min + (idx_low.float() + 0.5) * bw)
@@ -873,6 +900,7 @@ class LatentMoEHDM(nn.Module):
             moe.step_counts.zero_()
             moe.qb_hist.zero_()
             moe.qb_hist_n.zero_()
+            moe.qb_k_sum.zero_()
             moe._has_qb_obs = False
 
         if not log_stats:

@@ -142,7 +142,9 @@ def parse_args():
     p.add_argument("--fast", action="store_true", help="Use FastLatentMoEInference (GPU Triton megakernel or CPU oneDNN BF16/INT8)")
     p.add_argument("--quant", type=str, default="none", choices=["none", "int8", "int4"], help="Weight-only quantization (GPU: int8 ~3.3GB / int4 ~2.0GB; CPU: int8 oneDNN ~2.9GB)")
     p.add_argument("--dtype", type=str, default="bf16", choices=["bf16", "fp16", "fp32"], help="Compute dtype (bf16 fastest on Ampere+/CDNA3 & modern CPUs; fp16 on Turing)")
-    p.add_argument("--infer_top_k", type=int, default=0, help="Override active MoE top_k at inference (0=model default 8; 4 or 6 gives ~1.4-1.7x CPU speedup)")
+    p.add_argument("--infer_top_k", type=int, default=0, help="Override active MoE top_k at normal/low noise (0=model default 8; 4 or 6 gives ~1.4-1.7x CPU speedup)")
+    p.add_argument("--infer_top_k_high", type=int, default=0, help="Optional heavy-noise active MoE top_k for t >= --dual_t_split (e.g. 16 for dual-schedule checkpoints; 0=same as --infer_top_k)")
+    p.add_argument("--dual_t_split", type=float, default=0.8146, help="Timestep threshold t >= dual_t_split where --infer_top_k_high is active (default 0.8146 for LN(1.9,0.9) vs LN(1.4,1.0))")
     p.add_argument("--cfg_interval", type=str, default="", help="Optional Karras Guidance Interval 't_min,t_max' (e.g. '0.15,0.85' skips neg CFG pass outside interval, ~25-30%% faster)")
     p.add_argument("--low_vram", action="store_true", help="Sequentially offload Qwen3 -> DiT -> FLUX.2 VAE to minimize peak VRAM/RAM")
     p.add_argument("--seq_cfg", action="store_true", help="Run positive and negative CFG passes sequentially (B=1) to halve activation memory")
@@ -281,9 +283,12 @@ def main():
         if hasattr(runner, "reset_cache"):
             runner.reset_cache()
 
+        base_k = args.infer_top_k if args.infer_top_k > 0 else int(cfg.top_k)
+
         for i in range(args.steps):
             t_val = float(sigmas[i].item())
             dt = float((sigmas[i] - sigmas[i + 1]).item())
+            step_k = int(args.infer_top_k_high) if (args.infer_top_k_high > 0 and t_val >= args.dual_t_split) else base_k
             use_cfg_step = (args.cfg > 1.0) and (cfg_t_min <= t_val <= cfg_t_max)
             allow_cache = (0 < i < args.steps - 1) and (not args.seq_cfg) and use_cfg_step
 
@@ -291,19 +296,19 @@ def main():
                 t_1 = torch.full((1,), t_val, device=device, dtype=torch.float32)
                 with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
                     if args.fast:
-                        v = runner(z.to(amp_dtype), t_1, ctx=ctx_both[0:1], pos_map=pos_map_1, addon_info=log_ar_1, allow_cache=False).float()
+                        v = runner(z.to(amp_dtype), t_1, ctx=ctx_both[0:1], pos_map=pos_map_1, addon_info=log_ar_1, allow_cache=False, top_k=step_k).float()
                     else:
-                        v = runner(z.to(amp_dtype), t_1, ctx=ctx_both[0:1], pos_map=pos_map_1, addon_info=log_ar_1).float()
+                        v = runner(z.to(amp_dtype), t_1, ctx=ctx_both[0:1], pos_map=pos_map_1, addon_info=log_ar_1, top_k=step_k).float()
                 z = z - dt * v
             elif args.seq_cfg:
                 t_1 = torch.full((1,), t_val, device=device, dtype=torch.float32)
                 with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
                     if args.fast:
-                        v_pos = runner(z.to(amp_dtype), t_1, ctx=ctx_both[0:1], pos_map=pos_map_1, addon_info=log_ar_1, allow_cache=False).float()
-                        v_neg = runner(z.to(amp_dtype), t_1, ctx=ctx_both[1:2], pos_map=pos_map_1, addon_info=log_ar_1, allow_cache=False).float()
+                        v_pos = runner(z.to(amp_dtype), t_1, ctx=ctx_both[0:1], pos_map=pos_map_1, addon_info=log_ar_1, allow_cache=False, top_k=step_k).float()
+                        v_neg = runner(z.to(amp_dtype), t_1, ctx=ctx_both[1:2], pos_map=pos_map_1, addon_info=log_ar_1, allow_cache=False, top_k=step_k).float()
                     else:
-                        v_pos = runner(z.to(amp_dtype), t_1, ctx=ctx_both[0:1], pos_map=pos_map_1, addon_info=log_ar_1).float()
-                        v_neg = runner(z.to(amp_dtype), t_1, ctx=ctx_both[1:2], pos_map=pos_map_1, addon_info=log_ar_1).float()
+                        v_pos = runner(z.to(amp_dtype), t_1, ctx=ctx_both[0:1], pos_map=pos_map_1, addon_info=log_ar_1, top_k=step_k).float()
+                        v_neg = runner(z.to(amp_dtype), t_1, ctx=ctx_both[1:2], pos_map=pos_map_1, addon_info=log_ar_1, top_k=step_k).float()
                 z = z - dt * (v_neg + args.cfg * (v_pos - v_neg))
             else:
                 t_2 = torch.full((2,), t_val, device=device, dtype=torch.float32)
@@ -311,12 +316,12 @@ def main():
                     if args.fast:
                         v_both = runner(
                             z.to(amp_dtype).repeat(2, 1, 1, 1), t_2, ctx=ctx_both,
-                            pos_map=pos_map_2, addon_info=log_ar_2, allow_cache=allow_cache,
+                            pos_map=pos_map_2, addon_info=log_ar_2, allow_cache=allow_cache, top_k=step_k,
                         ).float()
                     else:
                         v_both = runner(
                             z.to(amp_dtype).repeat(2, 1, 1, 1), t_2, ctx=ctx_both,
-                            pos_map=pos_map_2, addon_info=log_ar_2,
+                            pos_map=pos_map_2, addon_info=log_ar_2, top_k=step_k,
                         ).float()
                 v_pos, v_neg = v_both.chunk(2, dim=0)
                 z = z - dt * (v_neg + args.cfg * (v_pos - v_neg))

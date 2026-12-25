@@ -71,6 +71,9 @@ def parse_args():
     p.add_argument("--hdm_cfg", type=float, default=3.0)
     p.add_argument("--hdm_res", type=int, default=512)
     p.add_argument("--moe_lat_size", type=int, default=16, help="16 for 256px, 32 for 512px")
+    p.add_argument("--moe_top_k", type=int, default=8, help="Active routed experts at normal/low noise")
+    p.add_argument("--moe_top_k_high", type=int, default=0, help="Optional heavy-noise active routed experts for t >= --dual_t_split (e.g. 16)")
+    p.add_argument("--dual_t_split", type=float, default=0.8146, help="Timestep threshold t >= dual_t_split for --moe_top_k_high")
     p.add_argument("--vae_decode_chunk", type=int, default=16)
     p.add_argument("--val_shift", type=float, default=1.0)
     p.add_argument("--max_txt_len", type=int, default=128)
@@ -337,9 +340,10 @@ def main():
         for i in range(args.steps):
             t_val = float(sigmas[i].item())
             dt = float((sigmas[i] - sigmas[i + 1]).item())
+            step_k = int(args.moe_top_k_high) if (args.moe_top_k_high > 0 and t_val >= args.dual_t_split) else int(args.moe_top_k)
             t_vec = torch.full((2 * n,), t_val, device=device, dtype=torch.float32)
             with torch.amp.autocast("cuda", dtype=amp_dtype):
-                v_both = moe_model(z.to(amp_dtype).repeat(2, 1, 1, 1), t_vec, ctx=ctx_both, pos_map=pm, addon_info=lar).float()
+                v_both = moe_model(z.to(amp_dtype).repeat(2, 1, 1, 1), t_vec, ctx=ctx_both, pos_map=pm, addon_info=lar, top_k=step_k).float()
             v_pos, v_neg = v_both.chunk(2, dim=0)
             z = z - dt * (v_neg + cfg_scale * (v_pos - v_neg))
         z_unp = unpatchify_flux2_latents(z * bn_std + bn_mean).to(amp_dtype)

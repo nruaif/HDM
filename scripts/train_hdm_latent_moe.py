@@ -104,8 +104,15 @@ def parse_args():
     p.add_argument("--lr_schedule", type=str, default="cosine", choices=["cosine", "constant"])
     p.add_argument("--min_lr_ratio", type=float, default=0.1)
     p.add_argument("--timestep_schedule", type=str, default="logit_normal", choices=["logit_normal", "moss"])
-    p.add_argument("--ln_mean", type=float, default=0.0, help="Logit-normal mean p_mu (e.g. 1.9 for 512px)")
-    p.add_argument("--ln_std", type=float, default=1.0, help="Logit-normal std p_sigma (e.g. 1.0)")
+    p.add_argument("--ln_mean", type=float, default=0.0, help="Logit-normal mean p_mu for normal-noise 1x-expert branch")
+    p.add_argument("--ln_std", type=float, default=1.0, help="Logit-normal std p_sigma for normal-noise 1x-expert branch")
+    p.add_argument("--dual_schedule", action="store_true", help="Enable overlapping dual Logit-Normal schedule: heavy noise activates top_k_high experts, normal noise activates top_k experts")
+    p.add_argument("--ln_mean_high", type=float, default=1.9, help="Heavy-noise Logit-Normal mean (activates --top_k_high experts)")
+    p.add_argument("--ln_std_high", type=float, default=0.9, help="Heavy-noise Logit-Normal std")
+    p.add_argument("--top_k_high", type=int, default=16, help="Active routed experts per token on heavy-noise branch (e.g. 2x --top_k)")
+    p.add_argument("--dual_high_micros", type=int, default=2, help="Number of grad_accum microbatches per step using heavy-noise top_k_high schedule")
+    p.add_argument("--dual_high_sub_bs", type=int, default=64, help="Sub-microbatch size for DiT fwd/bwd on top_k_high microbatches to keep B*K VRAM constant (0=full batch_size)")
+    p.add_argument("--dual_t_split", type=float, default=0.0, help="Sampling timestep threshold t >= t_split for top_k_high (0=auto Bayes equal-density crossover)")
     p.add_argument("--moss_phase", type=int, default=0, choices=[0, 1, 2, 3, 4], help="0=auto by step fraction, 1-4=pin to MOSS Table 6 interval")
     p.add_argument("--val_shift", type=float, default=1.0, help="Inference Euler timestep shift (3.0 for MOSS-Image)")
     p.add_argument("--max_grad_norm", type=float, default=1.0)
@@ -839,6 +846,30 @@ def encode_hdm_text(tokenizer, te: MultiLayerTextEncoder, texts: list[str], devi
 # ---------------------------------------------------------------------------
 # 3. Validation, EMA, Checkpointing
 # ---------------------------------------------------------------------------
+def compute_dual_t_split(
+    mu_low: float, std_low: float, mu_high: float, std_high: float, p_high: float = 0.5
+) -> float:
+    """Bayes equal-density crossover t = sigmoid(z*) where p_high * N(z; mu_high, std_high^2) == (1-p_high) * N(z; mu_low, std_low^2)."""
+    p_h = min(max(float(p_high), 1e-4), 1.0 - 1e-4)
+    lo, hi = min(float(mu_low), float(mu_high)), max(float(mu_low), float(mu_high))
+    if hi - lo < 1e-6:
+        return 1.0 / (1.0 + math.exp(-0.5 * (lo + hi)))
+    log_prior = math.log(p_h / (1.0 - p_h))
+    log_std_ratio = math.log(max(float(std_low), 1e-6) / max(float(std_high), 1e-6))
+
+    def log_odds(z: float) -> float:
+        return (
+            log_prior
+            + log_std_ratio
+            - 0.5 * ((z - mu_high) / max(float(std_high), 1e-6)) ** 2
+            + 0.5 * ((z - mu_low) / max(float(std_low), 1e-6)) ** 2
+        )
+
+    zs = [lo + (hi - lo) * i / 2000.0 for i in range(2001)]
+    best_z = min(zs, key=lambda z: abs(log_odds(z)))
+    return 1.0 / (1.0 + math.exp(-best_z))
+
+
 def unpatchify_flux2_latents(z128: torch.Tensor) -> torch.Tensor:
     b, c, h, w = z128.shape
     return z128.view(b, c // 4, 2, 2, h, w).permute(0, 1, 4, 2, 5, 3).reshape(b, c // 4, h * 2, w * 2)
@@ -852,7 +883,20 @@ def run_validation(raw_model: LatentMoEHDM, ema_sd, te, tokenizer, val_prompts, 
         backup_sd = {k: v.detach().cpu().clone() for k, v in raw_model.state_dict().items()}
         raw_model.load_state_dict({k: v.to(device=device) for k, v in ema_sd.items()}, strict=False)
 
-    print(f"[val] Step {step}: generating {len(val_prompts)} images ({args.val_steps} Euler steps, CFG={args.val_cfg})...", flush=True)
+    use_dual_val = bool(
+        getattr(args, "dual_schedule", False)
+        and getattr(args, "top_k_high", args.top_k) > args.top_k
+        and not args.dense
+        and args.num_routed_experts > 0
+    )
+    n_high_m = max(1, min(args.grad_accum - 1, int(getattr(args, "dual_high_micros", args.grad_accum // 2)))) if args.grad_accum > 1 else 1
+    val_t_split = (
+        float(args.dual_t_split)
+        if getattr(args, "dual_t_split", 0.0) > 0.0
+        else compute_dual_t_split(args.ln_mean, args.ln_std, args.ln_mean_high, args.ln_std_high, p_high=n_high_m / float(args.grad_accum))
+    )
+    dual_msg = f", dual_k={args.top_k_high}->{args.top_k}@t={val_t_split:.3f}" if use_dual_val else ""
+    print(f"[val] Step {step}: generating {len(val_prompts)} images ({args.val_steps} Euler steps, CFG={args.val_cfg}{dual_msg})...", flush=True)
     t0 = time.time()
     n = len(val_prompts)
     ctx_both = encode_hdm_text(tokenizer, te, val_prompts + [VAL_NEG_PROMPT] * n, device, amp_dtype, args.max_txt_len, ctx_dim)
@@ -888,6 +932,7 @@ def run_validation(raw_model: LatentMoEHDM, ema_sd, te, tokenizer, val_prompts, 
         for i in range(args.val_steps):
             t_val = float(sigmas[i].item())
             dt = float((sigmas[i] - sigmas[i + 1]).item())
+            step_k = int(args.top_k_high) if (use_dual_val and t_val >= val_t_split) else int(args.top_k)
             t_vec = torch.full((2 * n,), t_val, device=device, dtype=torch.float32)
             with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
                 v_both = raw_model(
@@ -896,6 +941,7 @@ def run_validation(raw_model: LatentMoEHDM, ema_sd, te, tokenizer, val_prompts, 
                     ctx=ctx_both,
                     pos_map=pos_map.repeat(2, 1, 1),
                     addon_info=log_ar.repeat(2, 1),
+                    top_k=step_k,
                 ).float()
             v_pos, v_neg = v_both.chunk(2, dim=0)
             z = z - dt * (v_neg + args.val_cfg * (v_pos - v_neg))
@@ -1253,7 +1299,25 @@ def main():
     last_save_t = time.time()
     t_log = time.time()
     loss_acc_gpu = torch.zeros((), device=device, dtype=torch.float32)
+    loss_high_gpu = torch.zeros((), device=device, dtype=torch.float32)
+    loss_norm_gpu = torch.zeros((), device=device, dtype=torch.float32)
     log_n = 0
+
+    use_dual = bool(args.dual_schedule and args.top_k_high > args.top_k and n_routed > 0)
+    dual_high_micros = max(1, min(args.grad_accum - 1, int(args.dual_high_micros))) if (use_dual and args.grad_accum > 1) else (1 if use_dual else 0)
+    dual_norm_micros = max(1, args.grad_accum - dual_high_micros)
+    if rank == 0 and use_dual:
+        auto_ts = args.dual_t_split if args.dual_t_split > 0.0 else compute_dual_t_split(
+            args.ln_mean, args.ln_std, args.ln_mean_high, args.ln_std_high, p_high=dual_high_micros / float(args.grad_accum)
+        )
+        print(
+            f"[dual-schedule] Enabled: heavy={dual_high_micros}/{args.grad_accum} micros "
+            f"(LN({args.ln_mean_high}, {args.ln_std_high}), top_k={args.top_k_high}, sub_bs={args.dual_high_sub_bs}) | "
+            f"normal={dual_norm_micros}/{args.grad_accum} micros "
+            f"(LN({args.ln_mean}, {args.ln_std}), top_k={args.top_k}, bs={args.batch_size}) | "
+            f"infer t_split={auto_ts:.4f}",
+            flush=True,
+        )
 
     def _next_microbatch(queue: list):
         if use_worker_tok:
@@ -1337,13 +1401,18 @@ def main():
                 log_ar = log_ar.to(device, non_blocking=True)
                 ctx = encode_hdm_text(tokenizer, te, caps, device, amp_dtype, args.max_txt_len, ctx_dim, pad_mult=pad_mult)
 
+            is_high = bool(use_dual and (micro < dual_high_micros) and (not args.patch_forcing))
+            cur_k = int(args.top_k_high) if is_high else int(args.top_k)
+            cur_ln_mean = float(args.ln_mean_high) if is_high else float(args.ln_mean)
+            cur_ln_std = float(args.ln_std_high) if is_high else float(args.ln_std)
+
             noise = torch.randn_like(z0)
             if args.patch_forcing:
                 t_pf_max_ov = None
                 if args.pf_use_moss_tmax:
                     t_moss = sample_timesteps(
                         z0.size(0), step, args.steps, args.timestep_schedule, device,
-                        moss_phase=args.moss_phase, ln_mean=args.ln_mean, ln_std=args.ln_std,
+                        moss_phase=args.moss_phase, ln_mean=cur_ln_mean, ln_std=cur_ln_std,
                     )
                     t_pf_max_ov = 1.0 - t_moss.view(-1)
                 t = sample_ltg_timesteps(
@@ -1356,30 +1425,56 @@ def main():
                     z0.size(0),
                     step,
                     args.steps,
-                    args.timestep_schedule,
+                    "logit_normal" if is_high else args.timestep_schedule,
                     device,
                     moss_phase=args.moss_phase,
-                    ln_mean=args.ln_mean,
-                    ln_std=args.ln_std,
+                    ln_mean=cur_ln_mean,
+                    ln_std=cur_ln_std,
                 )
             z_t = (1.0 - t) * z0 + t * noise
             v_target = noise - z0
 
-            sync_ctx = model.no_sync() if (is_ddp and micro < args.grad_accum - 1) else torch.enable_grad()
-            with sync_ctx:
-                with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
-                    if args.patch_forcing:
-                        v_pred, logvar = model(
-                            z_t.to(amp_dtype), t.squeeze(1), ctx=ctx, pos_map=pos_map, addon_info=log_ar, return_logvar=True
-                        )
-                        fm_loss = F.mse_loss(v_pred.float(), v_target)
-                        nll_loss = patch_forcing_nll_loss(v_pred, v_target, logvar)
-                        loss = fm_loss + float(args.pf_nll_weight) * nll_loss
+            b_full = z0.size(0)
+            sub_bs = min(b_full, int(args.dual_high_sub_bs)) if (is_high and args.dual_high_sub_bs > 0) else b_full
+            for s0 in range(0, b_full, sub_bs):
+                s1 = min(b_full, s0 + sub_bs)
+                frac_sub = float(s1 - s0) / float(b_full)
+                slice_weight = inv_ga * frac_sub
+                is_last_sub = (micro == args.grad_accum - 1) and (s1 == b_full)
+                sync_ctx = model.no_sync() if (is_ddp and not is_last_sub) else torch.enable_grad()
+
+                zt_s = z_t[s0:s1]
+                vt_s = v_target[s0:s1]
+                t_s = t[s0:s1]
+                ctx_s = ctx[s0:s1]
+                pm_s = pos_map[s0:s1]
+                lar_s = log_ar[s0:s1]
+
+                with sync_ctx:
+                    with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+                        if args.patch_forcing:
+                            v_pred, logvar = model(
+                                zt_s.to(amp_dtype), t_s.squeeze(1), ctx=ctx_s, pos_map=pm_s, addon_info=lar_s,
+                                return_logvar=True, top_k=cur_k,
+                            )
+                            fm_loss = F.mse_loss(v_pred.float(), vt_s)
+                            nll_loss = patch_forcing_nll_loss(v_pred, vt_s, logvar)
+                            loss = fm_loss + float(args.pf_nll_weight) * nll_loss
+                        else:
+                            v_pred = model(
+                                zt_s.to(amp_dtype), t_s.view(-1), ctx=ctx_s, pos_map=pm_s, addon_info=lar_s,
+                                top_k=cur_k,
+                            )
+                            loss = F.mse_loss(v_pred.float(), vt_s)
+                    (loss * slice_weight).backward()
+
+                det_l = fm_loss.detach() if args.patch_forcing else loss.detach()
+                loss_acc_gpu.add_(det_l * slice_weight)
+                if use_dual:
+                    if is_high:
+                        loss_high_gpu.add_(det_l * (frac_sub / float(dual_high_micros)))
                     else:
-                        v_pred = model(z_t.to(amp_dtype), t.view(-1), ctx=ctx, pos_map=pos_map, addon_info=log_ar)
-                        loss = F.mse_loss(v_pred.float(), v_target)
-                (loss * inv_ga).backward()
-            loss_acc_gpu.add_(fm_loss.detach() * inv_ga if args.patch_forcing else loss.detach() * inv_ga)
+                        loss_norm_gpu.add_(det_l * (frac_sub / float(dual_norm_micros)))
 
         gn_t = torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
         for _, opt, _ in opts:
@@ -1401,23 +1496,35 @@ def main():
         if rank == 0 and is_log_step:
             dt = max(1e-3, time.time() - t_log)
             sps = log_n / dt
-            avg_l = float((loss_acc_gpu / float(log_n)).item())
-            gn = float(gn_t.item())
+            l_vec = (torch.stack([loss_acc_gpu, loss_high_gpu, loss_norm_gpu, gn_t.float()]) / torch.tensor([float(log_n), float(log_n), float(log_n), 1.0], device=device)).cpu()
+            avg_l = float(l_vec[0].item())
+            avg_hi = float(l_vec[1].item())
+            avg_lo = float(l_vec[2].item())
+            gn = float(l_vec[3].item())
             peak_gb = (torch.cuda.max_memory_allocated(device) / 1e9) if device.type == "cuda" else 0.0
             m2m = moe_stats.get("moe/max_to_mean_load", 0.0)
             dead = moe_stats.get("moe/dead_experts_avg", 0.0)
+            dual_str = f" (k{args.top_k_high}={avg_hi:.4f}, k{args.top_k}={avg_lo:.4f})" if use_dual else ""
             print(
-                f"[HDM-MoE {step:07d}/{args.steps}] loss={avg_l:.4f} | gn={gn:.2f} | "
+                f"[HDM-MoE {step:07d}/{args.steps}] loss={avg_l:.4f}{dual_str} | gn={gn:.2f} | "
                 f"m2m={m2m:.2f} | dead={dead:.1f} | lr_m={mult:.3f} | {sps:.2f} st/s | peak={peak_gb:.1f}GB",
                 flush=True,
             )
             if wandb_run is not None:
-                wandb_run.log({"train/loss": avg_l, "train/gn": gn, "train/lr_mult": mult, **moe_stats}, step=step)
+                wb_payload = {"train/loss": avg_l, "train/gn": gn, "train/lr_mult": mult, **moe_stats}
+                if use_dual:
+                    wb_payload["train/loss_high"] = avg_hi
+                    wb_payload["train/loss_normal"] = avg_lo
+                wandb_run.log(wb_payload, step=step)
             loss_acc_gpu.zero_()
+            loss_high_gpu.zero_()
+            loss_norm_gpu.zero_()
             log_n = 0
             t_log = time.time()
         elif is_log_step:
             loss_acc_gpu.zero_()
+            loss_high_gpu.zero_()
+            loss_norm_gpu.zero_()
             log_n = 0
 
         if is_log_step:

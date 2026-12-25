@@ -682,6 +682,7 @@ class FastLatentMoEInference(nn.Module):
         self._prev_h0: torch.Tensor | None = None
         self._cached_delta: torch.Tensor | None = None
         self._accum_dist: float = 0.0
+        self._prev_top_k: int | None = None
         self.cache_hits: int = 0
         self.total_evals: int = 0
         # Cached (cos, sin) RoPE tables per (layer_idx, pos_shape, dtype) to avoid recomputing exp/cos/sin every step on CPU
@@ -691,6 +692,7 @@ class FastLatentMoEInference(nn.Module):
         self._prev_h0 = None
         self._cached_delta = None
         self._accum_dist = 0.0
+        self._prev_top_k = None
         self.cache_hits = 0
         self.total_evals = 0
 
@@ -883,7 +885,7 @@ class FastLatentMoEInference(nn.Module):
             return torch.ops.quantized.linear_dynamic(out_flat.float(), dq["proj"], reduce_range=False).to(h.dtype)
         return attn.proj(out_flat)
 
-    def _run_moe(self, moe: nn.Module, eq: dict, dq: dict, h: torch.Tensor) -> torch.Tensor:
+    def _run_moe(self, moe: nn.Module, eq: dict, dq: dict, h: torch.Tensor, top_k: int | None = None) -> torch.Tensor:
         # Shared expert
         if self._use_cpu_onednn_int8:
             g, u = torch.ops.quantized.linear_dynamic(h.float(), dq["shared_gu"], reduce_range=False).chunk(2, dim=-1)
@@ -897,7 +899,7 @@ class FastLatentMoEInference(nn.Module):
         b, seq_len, _ = h.shape
         m_tot = b * seq_len
         n_exp = moe.num_routed_experts
-        k_top = self.infer_top_k
+        k_top = self.infer_top_k if top_k is None else int(top_k)
 
         # Router projection (FP32) + fused TopK-Sigmoid-Renorm
         logits = F.linear(h.reshape(m_tot, -1).float(), moe.router_weight)  # [M, E]
@@ -1071,8 +1073,15 @@ class FastLatentMoEInference(nn.Module):
         pos_map: torch.Tensor | None = None,
         addon_info: torch.Tensor | None = None,
         allow_cache: bool = True,
+        top_k: int | None = None,
     ) -> torch.Tensor:
         self.total_evals += 1
+        k_eff = self.infer_top_k if top_k is None else int(top_k)
+        if self._prev_top_k is not None and self._prev_top_k != k_eff:
+            self._prev_h0 = None
+            self._cached_delta = None
+            self._accum_dist = 0.0
+        self._prev_top_k = k_eff
         x = x.to(self.dtype)
         b = x.size(0)
         vis_tok, gh, gw = self.model._patchify(x)
@@ -1120,7 +1129,7 @@ class FastLatentMoEInference(nn.Module):
             attn_out = self._run_attn(i, blk.attn, self._cpu_dense_q[i], h_attn_in, pos_map, t_txt, gh, gw, use_sparse=use_sparse)
             h, h_mlp_in = self._res_adaln(h, attn_out, cur_gt_msa, cur_sc_mlp, cur_sh_mlp)
 
-            mlp_out = self._run_moe(blk.moe, self._expert_q[i], self._cpu_dense_q[i], h_mlp_in)
+            mlp_out = self._run_moe(blk.moe, self._expert_q[i], self._cpu_dense_q[i], h_mlp_in, top_k=k_eff)
             if i + 1 < n_blocks:
                 prev_gt_mlp = cur_gt_mlp
                 blk_n = getattr(self.model.blocks[i + 1], "_orig_mod", self.model.blocks[i + 1])
