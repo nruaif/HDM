@@ -55,7 +55,7 @@ IMAGENET_STD = (0.229, 0.224, 0.225)
 def parse_args():
     p = argparse.ArgumentParser(description="Held-out raw-pixel KDD & FDD eval on Shio-Koube/new-dan.")
     p.add_argument("--new_dan_repo", type=str, default="Shio-Koube/new-dan")
-    p.add_argument("--shard_name", type=str, default="shard-00000.tar")
+    p.add_argument("--shard_name", type=str, default="shard-00000.tar,shard-00001.tar")
     p.add_argument("--moe_ckpt", type=str, default="/root/outputs/hdm_latent_moe_3b/hdm_moe_latest.safetensors")
     p.add_argument("--hdm_repo", type=str, default="KBlueLeaf/HDM-xut-340M-anime")
     p.add_argument("--hdm_ckpt_file", type=str, default="hdm-xut-340M-512px-note.safetensors")
@@ -70,10 +70,13 @@ def parse_args():
     p.add_argument("--moe_cfg", type=float, default=4.0)
     p.add_argument("--hdm_cfg", type=float, default=3.0)
     p.add_argument("--hdm_res", type=int, default=512)
+    p.add_argument("--moe_lat_size", type=int, default=16, help="16 for 256px, 32 for 512px")
+    p.add_argument("--vae_decode_chunk", type=int, default=16)
     p.add_argument("--val_shift", type=float, default=1.0)
     p.add_argument("--max_txt_len", type=int, default=128)
     p.add_argument("--real_cache_path", type=str, default="/root/outputs/newdan_real_dinov2_5k.pt")
     p.add_argument("--seed", type=int, default=2026)
+    p.add_argument("--skip_hdm", action="store_true", help="Only evaluate LatentMoE-HDM (skip HDM-xut-340M-512px)")
     return p.parse_args()
 
 
@@ -166,62 +169,65 @@ def center_crop_resize_256(img: Image.Image) -> torch.Tensor:
 
 
 def load_newdan_samples(repo: str, shard_name: str, num_samples: int, seed: int):
-    tar_path = hf_hub_download(repo, shard_name, repo_type="model")
-    grouped: dict[str, dict[str, bytes]] = {}
-    with tarfile.open(tar_path, "r") as tf:
-        for m in tf.getmembers():
-            if not m.isfile():
-                continue
-            stem, ext = os.path.splitext(m.name)
-            ext = ext.lower()
-            if ext in (".webp", ".jpg", ".jpeg", ".png", ".txt", ".json"):
-                d = grouped.setdefault(stem, {})
-                d[ext] = tf.extractfile(m).read()
-
-    keys = sorted(k for k, v in grouped.items() if (".webp" in v or ".jpg" in v or ".png" in v) and (".txt" in v or ".json" in v))
-    rng = random.Random(seed)
-    rng.shuffle(keys)
-
     imgs, anima_caps, raw_caps = [], [], []
-    for k in keys:
+    rng = random.Random(seed)
+    for sname in [s.strip() for s in shard_name.split(",") if s.strip()]:
         if len(imgs) >= num_samples:
             break
-        v = grouped[k]
-        img_bytes = v.get(".webp") or v.get(".jpg") or v.get(".png")
-        try:
-            with Image.open(io.BytesIO(img_bytes)) as im:
-                im.load()
-                t_im = center_crop_resize_256(im)
-        except Exception:
-            continue
+        tar_path = hf_hub_download(repo, sname, repo_type="model")
+        grouped: dict[str, dict[str, bytes]] = {}
+        with tarfile.open(tar_path, "r") as tf:
+            for m in tf.getmembers():
+                if not m.isfile():
+                    continue
+                stem, ext = os.path.splitext(m.name)
+                ext = ext.lower()
+                if ext in (".webp", ".jpg", ".jpeg", ".png", ".txt", ".json"):
+                    d = grouped.setdefault(stem, {})
+                    d[ext] = tf.extractfile(m).read()
 
-        raw_txt = v.get(".txt", b"").decode("utf-8", errors="replace").strip()
-        raw_clean = ", ".join(t.strip().replace("_", " ") for t in raw_txt.split(",") if t.strip())
+        keys = sorted(k for k, v in grouped.items() if (".webp" in v or ".jpg" in v or ".png" in v) and (".txt" in v or ".json" in v))
+        rng.shuffle(keys)
 
-        # Format Anima prompt from structured Danbooru JSON if present, else clean raw_txt
-        anima_p = raw_clean
-        if ".json" in v and len(v[".json"]) > 30:
+        for k in keys:
+            if len(imgs) >= num_samples:
+                break
+            v = grouped[k]
+            img_bytes = v.get(".webp") or v.get(".jpg") or v.get(".png")
             try:
-                j = json.loads(v[".json"].decode("utf-8", errors="replace"))
-                cats = j.get("categories", {})
-                if cats:
-                    anima_p = format_danbooru_as_anima_prompt(
-                        char_s=" ".join(cats.get("character", [])),
-                        copy_s=" ".join(cats.get("copyright", [])),
-                        art_s=" ".join(cats.get("artist", [])),
-                        gen_s=" ".join(cats.get("general", [])),
-                        rating=j.get("rating_code", "g"),
-                        score=15,
-                        year=2025,
-                    )
+                with Image.open(io.BytesIO(img_bytes)) as im:
+                    im.load()
+                    t_im = center_crop_resize_256(im)
             except Exception:
-                pass
+                continue
 
-        if not anima_p or not raw_clean:
-            continue
-        imgs.append(t_im)
-        anima_caps.append(anima_p)
-        raw_caps.append(raw_clean)
+            raw_txt = v.get(".txt", b"").decode("utf-8", errors="replace").strip()
+            raw_clean = ", ".join(t.strip().replace("_", " ") for t in raw_txt.split(",") if t.strip())
+
+            # Format Anima prompt from structured Danbooru JSON if present, else clean raw_txt
+            anima_p = raw_clean
+            if ".json" in v and len(v[".json"]) > 30:
+                try:
+                    j = json.loads(v[".json"].decode("utf-8", errors="replace"))
+                    cats = j.get("categories", {})
+                    if cats:
+                        anima_p = format_danbooru_as_anima_prompt(
+                            char_s=" ".join(cats.get("character", [])),
+                            copy_s=" ".join(cats.get("copyright", [])),
+                            art_s=" ".join(cats.get("artist", [])),
+                            gen_s=" ".join(cats.get("general", [])),
+                            rating=j.get("rating_code", "g"),
+                            score=15,
+                            year=2025,
+                        )
+                except Exception:
+                    pass
+
+            if not anima_p or not raw_clean:
+                continue
+            imgs.append(t_im)
+            anima_caps.append(anima_p)
+            raw_caps.append(raw_clean)
 
     return torch.stack(imgs, dim=0), anima_caps, raw_caps
 
@@ -295,9 +301,14 @@ def main():
     te = MultiLayerTextEncoder(qwen, te_layers).to(device).eval()
     ctx_dim = int(qwen.config.hidden_size) * len(te_layers)
 
-    cfg = LatentMoEConfig(text_in_dim=ctx_dim, vae_channels=128, patch_size=1, top_k=8, tread_rate=0.0, use_logit_qb=True)
-    moe_model = LatentMoEHDM(cfg).to(device).eval()
     sd = {k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v for k, v in load_file(args.moe_ckpt, device="cpu").items()}
+    use_res_cnn = any(k.startswith("res_cnn.") for k in sd)
+    res_cnn_dim = int(sd["res_cnn.conv_in.weight"].shape[0]) if use_res_cnn else 256
+    cfg = LatentMoEConfig(
+        text_in_dim=ctx_dim, vae_channels=128, patch_size=1, top_k=8, tread_rate=0.0, use_logit_qb=True,
+        use_res_cnn=use_res_cnn, res_cnn_dim=res_cnn_dim,
+    )
+    moe_model = LatentMoEHDM(cfg).to(device).eval()
     moe_model.load_state_dict(sd, strict=True)
     moe_model.cast_experts_dtype(amp_dtype)
     del sd
@@ -306,7 +317,9 @@ def main():
     bn_mean = vae.bn.running_mean.to(device=device, dtype=torch.float32).view(1, 128, 1, 1)
     bn_std = torch.sqrt(vae.bn.running_var.to(device=device, dtype=torch.float32).view(1, 128, 1, 1) + float(vae.config.batch_norm_eps))
 
-    pos_16 = make_axial_pos(16, 16, dtype=amp_dtype, device=device).unsqueeze(0)
+    lat_s = int(args.moe_lat_size)
+    moe_px = lat_s * 16
+    pos_lat = make_axial_pos(lat_s, lat_s, dtype=amp_dtype, device=device).unsqueeze(0)
     u_grid = torch.linspace(1.0, 0.0, args.steps + 1, device=device, dtype=torch.float32)
     s_val = float(args.val_shift)
     sigmas = (s_val * u_grid) / (1.0 + (s_val - 1.0) * u_grid) if s_val != 1.0 else u_grid
@@ -318,8 +331,8 @@ def main():
         with torch.amp.autocast("cuda", dtype=amp_dtype):
             ctx_both = te(toks["input_ids"].to(device), toks["attention_mask"].to(device)).to(amp_dtype)
         gen = torch.Generator(device=device).manual_seed(batch_seed)
-        z = torch.randn((n, 128, 16, 16), device=device, dtype=torch.float32, generator=gen)
-        pm = pos_16.expand(2 * n, -1, -1)
+        z = torch.randn((n, 128, lat_s, lat_s), device=device, dtype=torch.float32, generator=gen)
+        pm = pos_lat.expand(2 * n, -1, -1)
         lar = torch.zeros((2 * n, 1), device=device, dtype=torch.float32)
         for i in range(args.steps):
             t_val = float(sigmas[i].item())
@@ -329,10 +342,14 @@ def main():
                 v_both = moe_model(z.to(amp_dtype).repeat(2, 1, 1, 1), t_vec, ctx=ctx_both, pos_map=pm, addon_info=lar).float()
             v_pos, v_neg = v_both.chunk(2, dim=0)
             z = z - dt * (v_neg + cfg_scale * (v_pos - v_neg))
-        z32 = unpatchify_flux2_latents(z * bn_std + bn_mean).to(amp_dtype)
+        z_unp = unpatchify_flux2_latents(z * bn_std + bn_mean).to(amp_dtype)
         outs = []
-        for k in range(0, n, 32):
-            outs.append((vae.decode(z32[k : k + 32]).sample.float() / 2.0 + 0.5).clamp(0.0, 1.0))
+        dec_bs = max(1, int(args.vae_decode_chunk))
+        for k in range(0, n, dec_bs):
+            img_b = (vae.decode(z_unp[k : k + dec_bs]).sample.float() / 2.0 + 0.5).clamp(0.0, 1.0)
+            if img_b.shape[-2] != 256 or img_b.shape[-1] != 256:
+                img_b = F.interpolate(img_b, size=(256, 256), mode="bicubic", align_corners=False, antialias=True).clamp(0.0, 1.0)
+            outs.append(img_b.cpu())
         return torch.cat(outs, dim=0)
 
     loc_moe_feats = []
@@ -345,13 +362,18 @@ def main():
         fdd_moe = frechet_distance(real_feats, all_moe_feats)
         kdd_moe, kdd_moe_std = kernel_distance_kdd(real_feats, all_moe_feats)
         cos_moe = paired_cosine(real_feats, all_moe_feats)
-        print(f"[LatentMoE-HDM step={moe_step} | 256px | CFG={args.moe_cfg:.1f}] KDD = {kdd_moe:.4f} +/- {kdd_moe_std:.4f} | FDD = {fdd_moe:7.2f} | PairedCos = {cos_moe:.4f} ({time.time() - t_m:.1f}s)", flush=True)
+        print(f"[LatentMoE-HDM step={moe_step} | {moe_px}px | shift={args.val_shift:.1f} | CFG={args.moe_cfg:.1f}] KDD = {kdd_moe:.4f} +/- {kdd_moe_std:.4f} | FDD = {fdd_moe:7.2f} | PairedCos = {cos_moe:.4f} ({time.time() - t_m:.1f}s)", flush=True)
 
     del moe_model, te, qwen, tokenizer, vae, bn_mean, bn_std
     gc.collect()
     torch.cuda.empty_cache()
     if is_ddp:
         dist.barrier()
+
+    if args.skip_hdm:
+        if is_ddp:
+            dist.destroy_process_group()
+        return
 
     # 2. Official KBlueLeaf/HDM-xut-340M-anime (512px ckpt -> bicubic 256px)
     t_h = time.time()

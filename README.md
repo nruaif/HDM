@@ -1,5 +1,7 @@
 # [WIP] HDM - Home made Diffusion Models
 
+> **LatentMoE-HDM (`2.90B` Total / `350.5M` Active, FLUX.2 128ch VAE):** See [`README_LATENT_MOE.md`](README_LATENT_MOE.md) for the frozen reference architecture, custom Triton training & inference megakernel documentation, 512px live-streaming training commands, and RTX 3050 low-VRAM / 1024px sparse-attention inference guide.
+
 [![Source Code - HDM (Here)](https://img.shields.io/badge/Source_Code_(Here)-HDM-2ea44f)](https://github.com/KohakuBlueleaf/HDM)
 [![Source Code - HDM(ComfyUI)](https://img.shields.io/badge/Source_Code-HDM(ComfyUI)-2ea44f)](https://github.com/KohakuBlueleaf/HDM-ext)
 [![Model - HDM](https://img.shields.io/badge/Model-HDM-2ea44f)](https://huggingface.co/KBlueLeaf/HDM-xut-340M-anime)

@@ -16,11 +16,13 @@ from __future__ import annotations
 
 import argparse
 import gc
+import io
 import json
 import math
 import os
 import random
 import sys
+import tarfile
 import time
 from pathlib import Path
 
@@ -41,22 +43,41 @@ if str(REPO_ROOT / "src") not in sys.path:
 
 from xut.modules.axial_rope import make_axial_pos  # noqa: E402
 from xut.modules.latent_moe_hdm import LatentMoEConfig, LatentMoEHDM  # noqa: E402
+from xut.modules.patch_forcing import (  # noqa: E402
+    patch_forcing_nll_loss,
+    sample_dual_loop,
+    sample_look_ahead,
+    sample_ltg_timesteps,
+)
 from xut.train_helpers import (  # noqa: E402
+    POST_ID_RE,
     VAL_NEG_PROMPT,
+    CompactDanbooruIndex,
     MultiLayerTextEncoder,
     atomic_save_safetensors,
     cast_state_dict_floating,
+    cleanup_cached_tar,
+    download_tar_xet,
+    list_danbooru_shards,
     load_val_prompts,
     normalize_anima_caption,
     parse_te_layers,
     prune_old_checkpoints,
     shifted_square_crop_latent,
+    shifted_square_crop_pil,
 )
 
 
 def parse_args():
     p = argparse.ArgumentParser(description="Train HDM-LatentMoE-3B-A300M on FLUX.2 precached latents.")
-    p.add_argument("--cache_dir", type=str, required=True, help="Directory with shard_XXXXX.safetensors + .meta.json")
+    p.add_argument("--cache_dir", type=str, default="", help="Directory with shard_XXXXX.safetensors + .meta.json (unless --stream_danbooru or --stream_wds_repo)")
+    p.add_argument("--stream_danbooru", action="store_true", help="Stream Danbooru2026 tar shards on-the-fly with live FLUX.2 VAE encoding (zero latent disk cache)")
+    p.add_argument("--stream_wds_repo", type=str, default="", help="Stream WebDataset tar shards (image + .txt) from HF dataset repo, e.g. Shio-Koube/Anima-gen")
+    p.add_argument("--danbooru_repo", type=str, default="nyanko-devs/danbooru2026")
+    p.add_argument("--danbooru_index_dir", type=str, default="/tmp/danbooru2026_tag_vocab_index")
+    p.add_argument("--min_score", type=int, default=-999999)
+    p.add_argument("--min_year", type=int, default=0)
+    p.add_argument("--rating_filter", type=str, default="")
     p.add_argument("--output_dir", type=str, required=True)
     p.add_argument("--flux2_repo", type=str, default="black-forest-labs/FLUX.2-dev")
     p.add_argument("--te_repo", type=str, default="Qwen/Qwen3-0.6B")
@@ -75,12 +96,15 @@ def parse_args():
     p.add_argument("--expert_lr_mult", type=float, default=1.0, help="Optional multiplier for routed expert Muon LR")
     p.add_argument("--weight_decay", type=float, default=0.05)
     p.add_argument("--muon_wd", type=float, default=0.01)
+    p.add_argument("--muon_wd_decay_steps", type=int, default=0, help="Linearly decay Muon weight_decay to 0 over N steps from start_step (0=disabled)")
     p.add_argument("--normuon", action="store_true", help="Use NorMuon (arXiv:2510.05491): row-wise beta2 second-moment normalization + Frobenius norm preservation")
     p.add_argument("--normuon_beta2", type=float, default=0.95, help="NorMuon row-wise second-moment EMA decay (default 0.95)")
     p.add_argument("--warmup_steps", type=int, default=2000)
     p.add_argument("--lr_schedule", type=str, default="cosine", choices=["cosine", "constant"])
     p.add_argument("--min_lr_ratio", type=float, default=0.1)
     p.add_argument("--timestep_schedule", type=str, default="logit_normal", choices=["logit_normal", "moss"])
+    p.add_argument("--ln_mean", type=float, default=0.0, help="Logit-normal mean p_mu (e.g. 1.9 for 512px)")
+    p.add_argument("--ln_std", type=float, default=1.0, help="Logit-normal std p_sigma (e.g. 1.0)")
     p.add_argument("--moss_phase", type=int, default=0, choices=[0, 1, 2, 3, 4], help="0=auto by step fraction, 1-4=pin to MOSS Table 6 interval")
     p.add_argument("--val_shift", type=float, default=1.0, help="Inference Euler timestep shift (3.0 for MOSS-Image)")
     p.add_argument("--max_grad_norm", type=float, default=1.0)
@@ -88,14 +112,32 @@ def parse_args():
     p.add_argument("--logit_qb", action="store_true", help="Use Logit-Space Quantile Balancing with asymmetric load slack")
     p.add_argument("--qb_low_mult", type=float, default=0.8, help="Lower load bound multiplier for QB slack")
     p.add_argument("--qb_high_mult", type=float, default=1.6, help="Upper load bound multiplier for QB slack")
-    p.add_argument("--qb_alpha", type=float, default=0.1, help="Moving QB EMA smoothing rate")
+    p.add_argument("--qb_alpha", type=float, default=1.0, help="Moving QB EMA smoothing rate")
     p.add_argument("--reset_expert_bias", action="store_true", help="Reset loaded expert_bias to 0 (e.g. when hot-switching from sigmoid to logit QB)")
     p.add_argument("--tread_rate", type=float, default=0.0, help="TREAD visual token drop rate across middle blocks (e.g. 0.5)")
     p.add_argument("--tread_start", type=int, default=2)
     p.add_argument("--tread_end", type=int, default=22)
     p.add_argument("--top_k", type=int, default=6, help="Number of active routed experts per token")
+    p.add_argument("--num_layers", type=int, default=24)
+    p.add_argument("--hidden_dim", type=int, default=1024)
+    p.add_argument("--num_heads", type=int, default=16)
+    p.add_argument("--shared_ffn_dim", type=int, default=512, help="Shared/dense SwiGLU FFN hidden dim")
+    p.add_argument("--num_routed_experts", type=int, default=128, help="0 = pure dense DiT (no routed MoE)")
+    p.add_argument("--dense", action="store_true", help="Shortcut for --num_routed_experts 0")
     p.add_argument("--fp8_moe", action="store_true", help="Use dynamic per-tensor FP8 Triton Grouped GEMM for routed experts")
     p.add_argument("--edm2_mp", action="store_true", help="EDM2 magnitude-preserving mode: input/post RMSNorm, mp_sum residuals, mp_silu, and forced weight norm")
+    p.add_argument("--use_res_cnn", action="store_true", help="Add zero-init TinyResCNN stem (1x1->3x3->3x3->1x1) after in_proj")
+    p.add_argument("--res_cnn_dim", type=int, default=256, help="Bottleneck channels for TinyResCNN stem")
+    p.add_argument("--patch_forcing", action="store_true", help="Enable Patch Forcing (arXiv:2604.19141): per-patch LTG timesteps + learned difficulty head")
+    p.add_argument("--pf_ltg_loc", type=float, default=0.0, help="LTG Logit-Normal location m for t_max (cleanliness)")
+    p.add_argument("--pf_ltg_scale", type=float, default=1.0, help="LTG Logit-Normal scale s for t_max")
+    p.add_argument("--pf_ltg_std", type=float, default=0.2, help="LTG lower-half truncated Gaussian spread sigma (0=standard global FM)")
+    p.add_argument("--pf_nll_weight", type=float, default=0.01, help="Patch-difficulty NLL loss weight lambda (paper default 0.01)")
+    p.add_argument("--pf_use_moss_tmax", action="store_true", help="Sample t_max from MOSS schedule instead of Logit-Normal before LTG spread")
+    p.add_argument("--val_sampler", type=str, default="euler", choices=["euler", "dual_loop", "look_ahead"], help="Validation ODE sampler")
+    p.add_argument("--pf_percentile", type=float, default=0.4, help="Confident patch percentile p for Dual-Loop / Look-Ahead")
+    p.add_argument("--pf_alpha", type=float, default=1.5, help="Context look-ahead factor alpha > 1 for Look-Ahead sampler")
+    p.add_argument("--pf_inner_steps", type=int, default=4, help="Inner refinement steps per outer step for Dual-Loop sampler")
     p.add_argument("--cfg_drop_prob", type=float, default=0.1)
     p.add_argument("--tag_dropout", type=float, default=0.1)
     p.add_argument("--ema_decay", type=float, default=0.9999)
@@ -104,12 +146,14 @@ def parse_args():
     p.add_argument("--grad_ckpt", action="store_true")
     p.add_argument("--compile", action="store_true", help="torch.compile blocks, Qwen3 TE, and Newton-Schulz")
     p.add_argument("--compile_mode", type=str, default="default", choices=["default", "max-autotune", "max-autotune-no-cudagraphs"], help="torch.compile mode")
+    p.add_argument("--act_mem_budget", type=float, default=1.0, help="torch._functorch.config.activation_memory_budget (e.g. 0.5 for min-cut remat)")
     p.add_argument("--txt_bucket_pool", type=int, default=0, help="Prefetch N microbatches and length-bucket captions to cut padding (e.g. 8 or 16)")
     p.add_argument("--seed", type=int, default=42)
 
     # Validation & Checkpointing
     p.add_argument("--resume", type=str, default="")
     p.add_argument("--auto_resume", action="store_true")
+    p.add_argument("--reset_step", action="store_true", help="Load weights from --resume/--auto_resume but reset step=0 (fresh warmup/LR)")
     p.add_argument("--val_every_mins", type=float, default=30.0)
     p.add_argument("--save_every_mins", type=float, default=30.0)
     p.add_argument("--val_prompts_file", type=str, default="")
@@ -369,7 +413,7 @@ def build_hybrid_muon_adamw(model: LatentMoEHDM, args):
             router_params.append(p)
         elif p.ndim == 3 and ("w_gate_up" in name or "w_down_exp" in name):
             expert_3d.append(p)
-        elif p.ndim == 2 and not any(k in name for k in ("out_proj", "adaln_single", "rope")):
+        elif p.ndim == 2 and not any(k in name for k in ("out_proj", "logvar_head", "adaln_single", "rope")):
             muon_2d.append(p)
         elif p.ndim < 2 or "norm" in name or "rope" in name or ("scale_shift_table" in name and not getattr(args, "edm2_mp", False)):
             adamw_nodecay.append(p)
@@ -388,23 +432,22 @@ def build_hybrid_muon_adamw(model: LatentMoEHDM, args):
     )
     optimizers.append(("muon2d", opt_muon_2d, args.muon_lr))
 
-    # 2. Stacked & DP-sharded 3D Expert Muon / NorMuon
-    exp_lr = args.muon_lr * args.expert_lr_mult
-    opt_exp_3d = BatchedExpertMuon(
-        expert_3d, lr=exp_lr, momentum=0.95, weight_decay=muon_wd, normuon=use_normuon, beta2=beta2
-    )
-    optimizers.append(("muon3d", opt_exp_3d, exp_lr))
+    # 2. Stacked & DP-sharded 3D Expert Muon / NorMuon (only when routed experts exist)
+    if expert_3d:
+        exp_lr = args.muon_lr * args.expert_lr_mult
+        opt_exp_3d = BatchedExpertMuon(
+            expert_3d, lr=exp_lr, momentum=0.95, weight_decay=muon_wd, normuon=use_normuon, beta2=beta2
+        )
+        optimizers.append(("muon3d", opt_exp_3d, exp_lr))
 
     # 3. Fused AdamW for 1D, AdaLN-Single, out_proj, RoPE, and FP32 router
-    opt_adamw = torch.optim.AdamW(
-        [
-            {"params": adamw_decay, "lr": args.adamw_lr, "weight_decay": args.weight_decay},
-            {"params": adamw_nodecay, "lr": args.adamw_lr, "weight_decay": 0.0},
-            {"params": router_params, "lr": args.router_lr, "weight_decay": 0.0},
-        ],
-        betas=(0.9, 0.95),
-        fused=use_cuda,
-    )
+    adamw_groups = [
+        {"params": adamw_decay, "lr": args.adamw_lr, "weight_decay": args.weight_decay},
+        {"params": adamw_nodecay, "lr": args.adamw_lr, "weight_decay": 0.0},
+    ]
+    if router_params:
+        adamw_groups.append({"params": router_params, "lr": args.router_lr, "weight_decay": 0.0})
+    opt_adamw = torch.optim.AdamW(adamw_groups, betas=(0.9, 0.95), fused=use_cuda)
     optimizers.append(("adamw", opt_adamw, None))
     return optimizers
 
@@ -469,6 +512,195 @@ class PrecachedFlux2Dataset(IterableDataset):
                     )
                     yield z_crop, pos_map, float(log_ar), cap
                 del tensors, meta
+
+
+def patchify_flux2_latents(z32: torch.Tensor) -> torch.Tensor:
+    b, c, h, w = z32.shape
+    return z32.view(b, c, h // 2, 2, w // 2, 2).permute(0, 1, 3, 5, 2, 4).reshape(b, c * 4, h // 2, w // 2)
+
+
+class StreamingDanbooruDataset(IterableDataset):
+    """Streams Danbooru2026 tar shards on-the-fly with HDM shifted square crop and immediate tar cleanup."""
+
+    def __init__(
+        self,
+        danbooru_repo: str,
+        index_dir: str | Path,
+        crop_lat_size: int = 32,
+        tag_dropout: float = 0.1,
+        cfg_drop_prob: float = 0.1,
+        min_score: int = -999999,
+        min_year: int = 0,
+        rating_filter: str = "",
+        hf_token: str | None = None,
+        seed: int = 42,
+    ):
+        super().__init__()
+        self.danbooru_repo = danbooru_repo
+        self.index_dir = Path(index_dir)
+        self.crop_px = int(crop_lat_size) * 16
+        self.tag_dropout = float(tag_dropout)
+        self.cfg_drop_prob = float(cfg_drop_prob)
+        self.min_score = int(min_score)
+        self.min_year = int(min_year)
+        self.rating_filter = rating_filter
+        self.hf_token = hf_token
+        self.seed = int(seed)
+        self.shards = list_danbooru_shards(danbooru_repo, hf_token=hf_token)
+        if not self.shards:
+            raise FileNotFoundError(f"No shards found in {danbooru_repo}!")
+
+    def __iter__(self):
+        wi = torch.utils.data.get_worker_info()
+        wid = wi.id if wi is not None else 0
+        nw = wi.num_workers if wi is not None else 1
+        rank = dist.get_rank() if dist.is_initialized() else 0
+        world = dist.get_world_size() if dist.is_initialized() else 1
+        global_wid = rank * nw + wid
+        total_workers = world * nw
+        rng = random.Random(self.seed + global_wid * 10007)
+
+        index = CompactDanbooruIndex.load_or_build(
+            self.index_dir,
+            danbooru_repo=self.danbooru_repo,
+            rating_filter=self.rating_filter,
+            min_score=self.min_score,
+            min_year=self.min_year,
+            hf_token=self.hf_token,
+        )
+        img_exts = (".jpg", ".jpeg", ".png", ".webp")
+
+        while True:
+            shard_list = list(self.shards)
+            rng.shuffle(shard_list)
+            my_shards = shard_list[global_wid::total_workers] if len(shard_list) >= total_workers else shard_list
+            for rel_shard in my_shards:
+                local_tar = None
+                try:
+                    local_tar = download_tar_xet(self.danbooru_repo, rel_shard, self.hf_token)
+                    entries: list[tuple[bytes, str]] = []
+                    with tarfile.open(local_tar, "r") as tf:
+                        for member in tf:
+                            if not member.isfile() or not member.name.lower().endswith(img_exts):
+                                continue
+                            m = POST_ID_RE.search(Path(member.name).stem)
+                            if not m:
+                                continue
+                            raw_cap = index.get(int(m.group(1)))
+                            if not raw_cap:
+                                continue
+                            f_obj = tf.extractfile(member)
+                            if f_obj is not None:
+                                entries.append((f_obj.read(), raw_cap))
+                except Exception:
+                    entries = []
+                finally:
+                    if local_tar is not None:
+                        cleanup_cached_tar(local_tar)
+
+                rng.shuffle(entries)
+                for raw_bytes, raw_cap in entries:
+                    try:
+                        with Image.open(io.BytesIO(raw_bytes)) as img:
+                            img.load()
+                            u8_crop, pos_map, log_ar = shifted_square_crop_pil(
+                                img, crop_size=self.crop_px, token_stride=16
+                            )
+                    except Exception:
+                        continue
+                    cap = "" if rng.random() < self.cfg_drop_prob else normalize_anima_caption(
+                        raw_cap, tag_shuffle=True, tag_dropout=self.tag_dropout
+                    )
+                    yield u8_crop, pos_map, float(log_ar), cap
+                del entries
+
+
+class StreamingWdsDataset(IterableDataset):
+    """Streams WebDataset tar shards (image + .txt) from a HuggingFace dataset repo with immediate tar cleanup."""
+
+    def __init__(
+        self,
+        repo_id: str,
+        crop_lat_size: int = 32,
+        tag_dropout: float = 0.1,
+        cfg_drop_prob: float = 0.1,
+        hf_token: str | None = None,
+        seed: int = 42,
+    ):
+        super().__init__()
+        from huggingface_hub import HfApi
+
+        self.repo_id = repo_id
+        self.crop_px = int(crop_lat_size) * 16
+        self.tag_dropout = float(tag_dropout)
+        self.cfg_drop_prob = float(cfg_drop_prob)
+        self.hf_token = hf_token
+        self.seed = int(seed)
+        self.shards = sorted(f for f in HfApi(token=hf_token).list_repo_files(repo_id, repo_type="dataset") if f.endswith(".tar"))
+        if not self.shards:
+            raise FileNotFoundError(f"No .tar shards found in {repo_id}!")
+
+    def __iter__(self):
+        from huggingface_hub import hf_hub_download
+
+        wi = torch.utils.data.get_worker_info()
+        wid = wi.id if wi is not None else 0
+        nw = wi.num_workers if wi is not None else 1
+        rank = dist.get_rank() if dist.is_initialized() else 0
+        world = dist.get_world_size() if dist.is_initialized() else 1
+        global_wid = rank * nw + wid
+        total_workers = world * nw
+        rng = random.Random(self.seed + global_wid * 10007)
+        img_exts = (".jpg", ".jpeg", ".png", ".webp")
+
+        while True:
+            shard_list = list(self.shards)
+            rng.shuffle(shard_list)
+            my_shards = shard_list[global_wid::total_workers] if len(shard_list) >= total_workers else shard_list
+            for rel_shard in my_shards:
+                local_tar = None
+                grouped: dict[str, dict[str, bytes]] = {}
+                try:
+                    local_tar = hf_hub_download(self.repo_id, rel_shard, repo_type="dataset", token=self.hf_token)
+                    with tarfile.open(local_tar, "r") as tf:
+                        for member in tf:
+                            if not member.isfile():
+                                continue
+                            stem, ext = os.path.splitext(member.name)
+                            ext = ext.lower()
+                            if ext in img_exts or ext == ".txt":
+                                f_obj = tf.extractfile(member)
+                                if f_obj is not None:
+                                    grouped.setdefault(stem, {})[ext] = f_obj.read()
+                except Exception:
+                    grouped = {}
+                finally:
+                    if local_tar is not None:
+                        cleanup_cached_tar(local_tar)
+
+                entries = [
+                    (v.get(".webp") or v.get(".jpg") or v.get(".jpeg") or v.get(".png"), v[".txt"].decode("utf-8", errors="replace").strip())
+                    for v in grouped.values()
+                    if ".txt" in v and any(e in v for e in img_exts)
+                ]
+                del grouped
+                rng.shuffle(entries)
+                for raw_bytes, raw_cap in entries:
+                    if not raw_bytes or not raw_cap:
+                        continue
+                    try:
+                        with Image.open(io.BytesIO(raw_bytes)) as img:
+                            img.load()
+                            u8_crop, pos_map, log_ar = shifted_square_crop_pil(
+                                img, crop_size=self.crop_px, token_stride=16
+                            )
+                    except Exception:
+                        continue
+                    cap = "" if rng.random() < self.cfg_drop_prob else normalize_anima_caption(
+                        raw_cap, tag_shuffle=True, tag_dropout=self.tag_dropout
+                    )
+                    yield u8_crop, pos_map, float(log_ar), cap
+                del entries
 
 
 def collate_fn(batch):
@@ -619,26 +851,43 @@ def run_validation(raw_model: LatentMoEHDM, ema_sd, te, tokenizer, val_prompts, 
 
     gen = torch.Generator(device=device).manual_seed(args.seed)
     z = torch.randn((n, 128, lh, lw), device=device, dtype=torch.float32, generator=gen)
-    u_grid = torch.linspace(1.0, 0.0, args.val_steps + 1, device=device, dtype=torch.float32)
     s_val = float(args.val_shift)
-    if s_val != 1.0:
-        sigmas = (s_val * u_grid) / (1.0 + (s_val - 1.0) * u_grid)
+    if args.val_sampler == "look_ahead":
+        ctx_pos, ctx_neg = ctx_both.chunk(2, dim=0)
+        z = sample_look_ahead(
+            raw_model, z, ctx_pos, ctx_neg, pos_map, log_ar,
+            steps=max(1, args.val_steps // 2), cfg=args.val_cfg, shift=s_val,
+            percentile=args.pf_percentile, alpha=args.pf_alpha, amp_dtype=amp_dtype,
+        )
+    elif args.val_sampler == "dual_loop":
+        ctx_pos, ctx_neg = ctx_both.chunk(2, dim=0)
+        inner = max(1, int(args.pf_inner_steps))
+        outer = max(1, args.val_steps // inner)
+        z = sample_dual_loop(
+            raw_model, z, ctx_pos, ctx_neg, pos_map, log_ar,
+            outer_steps=outer, inner_steps=inner, cfg=args.val_cfg, shift=s_val,
+            percentile=args.pf_percentile, amp_dtype=amp_dtype,
+        )
     else:
-        sigmas = u_grid
-    for i in range(args.val_steps):
-        t_val = float(sigmas[i].item())
-        dt = float((sigmas[i] - sigmas[i + 1]).item())
-        t_vec = torch.full((2 * n,), t_val, device=device, dtype=torch.float32)
-        with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
-            v_both = raw_model(
-                z.to(amp_dtype).repeat(2, 1, 1, 1),
-                t_vec,
-                ctx=ctx_both,
-                pos_map=pos_map.repeat(2, 1, 1),
-                addon_info=log_ar.repeat(2, 1),
-            ).float()
-        v_pos, v_neg = v_both.chunk(2, dim=0)
-        z = z - dt * (v_neg + args.val_cfg * (v_pos - v_neg))
+        u_grid = torch.linspace(1.0, 0.0, args.val_steps + 1, device=device, dtype=torch.float32)
+        if s_val != 1.0:
+            sigmas = (s_val * u_grid) / (1.0 + (s_val - 1.0) * u_grid)
+        else:
+            sigmas = u_grid
+        for i in range(args.val_steps):
+            t_val = float(sigmas[i].item())
+            dt = float((sigmas[i] - sigmas[i + 1]).item())
+            t_vec = torch.full((2 * n,), t_val, device=device, dtype=torch.float32)
+            with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+                v_both = raw_model(
+                    z.to(amp_dtype).repeat(2, 1, 1, 1),
+                    t_vec,
+                    ctx=ctx_both,
+                    pos_map=pos_map.repeat(2, 1, 1),
+                    addon_info=log_ar.repeat(2, 1),
+                ).float()
+            v_pos, v_neg = v_both.chunk(2, dim=0)
+            z = z - dt * (v_neg + args.val_cfg * (v_pos - v_neg))
 
     if backup_sd is not None:
         raw_model.load_state_dict(backup_sd, strict=False)
@@ -706,10 +955,19 @@ def _get_moss_truncated_probs(mu: float, s: float, cutoff_a: float, rho: float, 
     return probs.to(device)
 
 
-def sample_timesteps(batch_size: int, step: int, total_steps: int, schedule: str, device: torch.device, moss_phase: int = 0) -> torch.Tensor:
+def sample_timesteps(
+    batch_size: int,
+    step: int,
+    total_steps: int,
+    schedule: str,
+    device: torch.device,
+    moss_phase: int = 0,
+    ln_mean: float = 0.0,
+    ln_std: float = 1.0,
+) -> torch.Tensor:
     """Returns timesteps t in (0, 1] of shape [B, 1, 1, 1]."""
     if schedule != "moss":
-        return torch.sigmoid(torch.randn(batch_size, 1, 1, 1, device=device))
+        return torch.sigmoid(torch.randn(batch_size, 1, 1, 1, device=device) * float(ln_std) + float(ln_mean))
 
     frac = float(step) / float(max(1, total_steps))
     T = 1000
@@ -803,8 +1061,14 @@ def main():
     te = MultiLayerTextEncoder(qwen, te_layers).to(device).eval()
     ctx_dim = int(qwen.config.hidden_size) * len(te_layers)
 
-    # 2. Build LatentMoE-HDM (3B-A300M)
+    # 2. Build LatentMoE-HDM (or Dense DiT-HDM when --dense / --num_routed_experts 0)
+    n_routed = 0 if args.dense else int(args.num_routed_experts)
     cfg = LatentMoEConfig(
+        num_layers=args.num_layers,
+        hidden_dim=args.hidden_dim,
+        num_heads=args.num_heads,
+        shared_ffn_dim=args.shared_ffn_dim,
+        num_routed_experts=n_routed,
         text_in_dim=ctx_dim,
         vae_channels=128,
         patch_size=1,
@@ -818,6 +1082,9 @@ def main():
         qb_alpha=args.qb_alpha,
         fp8_moe=args.fp8_moe,
         edm2_mp=args.edm2_mp,
+        use_res_cnn=args.use_res_cnn,
+        res_cnn_dim=args.res_cnn_dim,
+        use_patch_forcing=args.patch_forcing,
     )
     raw_model = LatentMoEHDM(cfg).to(device)
     raw_model.set_grad_ckpt(args.grad_ckpt)
@@ -826,12 +1093,26 @@ def main():
     resume_file = args.resume or (str(out_dir / "hdm_moe_latest.safetensors") if args.auto_resume and (out_dir / "hdm_moe_latest.safetensors").is_file() else "")
     if resume_file and Path(resume_file).is_file():
         sd = {k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v for k, v in load_file(resume_file, device="cpu").items()}
-        raw_model.load_state_dict(sd, strict=True)
+        allow_missing_prefixes = []
+        if args.use_res_cnn and not any(k.startswith("res_cnn.") for k in sd):
+            allow_missing_prefixes.append("res_cnn.")
+        if args.patch_forcing and not any(k.startswith("logvar_head.") for k in sd):
+            allow_missing_prefixes.append("logvar_head.")
+        if allow_missing_prefixes:
+            res_load = raw_model.load_state_dict(sd, strict=False)
+            assert not res_load.unexpected_keys, f"Unexpected keys: {res_load.unexpected_keys}"
+            assert all(any(k.startswith(pref) for pref in allow_missing_prefixes) for k in res_load.missing_keys), (
+                f"Unexpected missing keys: {res_load.missing_keys}"
+            )
+            if rank == 0:
+                print(f"[init] Hot-swapped zero-init modules {allow_missing_prefixes} onto {resume_file}", flush=True)
+        else:
+            raw_model.load_state_dict(sd, strict=True)
         mp = Path(resume_file).with_suffix(".json")
-        if mp.is_file():
+        if mp.is_file() and not args.reset_step:
             start_step = int(json.loads(mp.read_text(encoding="utf-8")).get("step", 0))
         if rank == 0:
-            print(f"[init] Resumed LatentMoE-HDM from {resume_file} (step={start_step})", flush=True)
+            print(f"[init] Resumed LatentMoE-HDM from {resume_file} (step={start_step}, reset_step={args.reset_step})", flush=True)
         if args.reset_expert_bias:
             raw_model.reset_expert_biases()
             if rank == 0:
@@ -847,6 +1128,11 @@ def main():
 
     if args.compile and device.type == "cuda":
         global _zeropower_via_newtonschulz5, _apply_normuon_scaling
+        if args.act_mem_budget < 1.0:
+            _ = torch._dynamo
+            import torch._functorch.config as _ft_cfg
+
+            _ft_cfg.activation_memory_budget = float(args.act_mem_budget)
         cmode = args.compile_mode
         raw_model.compile_blocks(mode=cmode, dynamic=True)
         te = torch.compile(te, mode=cmode, dynamic=True)
@@ -854,7 +1140,7 @@ def main():
         _apply_normuon_scaling = torch.compile(_apply_normuon_scaling, mode="default")
         if rank == 0:
             opt_tag = f"NorMuon(beta2={args.normuon_beta2})" if args.normuon else "Muon"
-            print(f"[perf] Compiled LatentMoE blocks, Qwen3 TE (mode={cmode}), and {opt_tag} Newton-Schulz with Triton", flush=True)
+            print(f"[perf] Compiled LatentMoE blocks, Qwen3 TE (mode={cmode}, act_mem_budget={args.act_mem_budget}), and {opt_tag} Newton-Schulz with Triton", flush=True)
 
     if rank == 0:
         tot_p, act_p = raw_model.count_params()
@@ -875,9 +1161,64 @@ def main():
             ema_sd = {k: v.detach().float().cpu().clone() for k, v in raw_model.state_dict().items() if v.is_floating_point()}
 
     # 4. DataLoader (tokenize inside background worker processes when txt_bucket_pool <= 1)
+    vae_enc = None
+    bn_mean = None
+    bn_std = None
+    if args.stream_danbooru or args.stream_wds_repo:
+        if args.stream_danbooru:
+            if rank == 0:
+                CompactDanbooruIndex.load_or_build(
+                    Path(args.danbooru_index_dir),
+                    danbooru_repo=args.danbooru_repo,
+                    rating_filter=args.rating_filter,
+                    min_score=args.min_score,
+                    min_year=args.min_year,
+                    hf_token=hf_token,
+                )
+            if is_ddp:
+                dist.barrier()
+        vae_tmp = AutoencoderKLFlux2.from_pretrained(args.flux2_repo, subfolder="vae", torch_dtype=amp_dtype, token=hf_token)
+        if device.type == "cuda":
+            from xut.modules.triton_flux2_vae import TritonFlux2VAEEncoder
+
+            vae_enc = TritonFlux2VAEEncoder(vae_tmp, dtype=torch.float16, chunk_size=24).to(device).eval()
+            del vae_tmp
+            if rank == 0:
+                print("[perf] Using TritonFlux2VAEEncoder (NHWC FP16, chunk=24, fused u8 conv_in + GroupNorm+SiLU + CDNA3 Conv3x3)", flush=True)
+        else:
+            vae_enc = vae_tmp.to(device).eval()
+            vae_enc.requires_grad_(False)
+            bn_mean = vae_enc.bn.running_mean.to(device=device, dtype=torch.float32).view(1, 128, 1, 1)
+            bn_std = torch.sqrt(vae_enc.bn.running_var.to(device=device, dtype=torch.float32).view(1, 128, 1, 1) + float(vae_enc.config.batch_norm_eps))
+        if args.stream_wds_repo:
+            dataset = StreamingWdsDataset(
+                args.stream_wds_repo,
+                crop_lat_size=args.crop_lat_size,
+                tag_dropout=args.tag_dropout,
+                cfg_drop_prob=args.cfg_drop_prob,
+                hf_token=hf_token,
+                seed=args.seed + start_step,
+            )
+        else:
+            dataset = StreamingDanbooruDataset(
+                args.danbooru_repo,
+                args.danbooru_index_dir,
+                crop_lat_size=args.crop_lat_size,
+                tag_dropout=args.tag_dropout,
+                cfg_drop_prob=args.cfg_drop_prob,
+                min_score=args.min_score,
+                min_year=args.min_year,
+                rating_filter=args.rating_filter,
+                hf_token=hf_token,
+                seed=args.seed + start_step,
+            )
+    else:
+        if not args.cache_dir:
+            raise ValueError("Must specify --cache_dir, --stream_danbooru, or --stream_wds_repo!")
+        dataset = PrecachedFlux2Dataset(args.cache_dir, crop_lat_size=args.crop_lat_size, tag_dropout=args.tag_dropout, cfg_drop_prob=args.cfg_drop_prob, seed=args.seed + start_step)
+
     use_worker_tok = args.txt_bucket_pool <= 1
     pad_mult = 16 if args.txt_bucket_pool > 1 else 0
-    dataset = PrecachedFlux2Dataset(args.cache_dir, crop_lat_size=args.crop_lat_size, tag_dropout=args.tag_dropout, cfg_drop_prob=args.cfg_drop_prob, seed=args.seed + start_step)
     active_collate = TokenizingCollator(tokenizer, args.max_txt_len, pad_mult=pad_mult) if use_worker_tok else collate_fn
     loader = DataLoader(dataset, batch_size=args.batch_size, num_workers=args.num_workers, collate_fn=active_collate, pin_memory=(device.type == "cuda"), persistent_workers=(args.num_workers > 0))
     data_iter = iter(loader)
@@ -929,14 +1270,23 @@ def main():
 
     mb_queue: list = []
     inv_ga = 1.0 / float(args.grad_accum)
+    base_muon_wd = 0.0 if args.edm2_mp else float(args.muon_wd)
 
     for step in range(start_step + 1, args.steps + 1):
         is_log_step = (step % args.log_every == 0) or (step == start_step + 1) or (step == args.steps)
         mult = lr_mult(step - 1, args.warmup_steps, args.steps, args.min_lr_ratio, args.lr_schedule)
+        wd_mult = (
+            max(0.0, 1.0 - float((step - 1) - start_step) / float(args.muon_wd_decay_steps))
+            if args.muon_wd_decay_steps > 0
+            else 1.0
+        )
+        cur_muon_wd = base_muon_wd * wd_mult
         for name, opt, base_lr in opts:
             if base_lr is not None:
                 for pg in opt.param_groups:
                     pg["lr"] = base_lr * mult
+                    if args.muon_wd_decay_steps > 0:
+                        pg["weight_decay"] = cur_muon_wd
             else:
                 for pg, blr in zip(opt.param_groups, adamw_base_lrs):
                     pg["lr"] = blr * mult
@@ -946,29 +1296,78 @@ def main():
             batch_item = _next_microbatch(mb_queue)
             if use_worker_tok:
                 z0, pos_map, log_ar, input_ids, attention_mask, non_empty_idx = batch_item
-                z0 = z0.to(device, dtype=torch.float32, non_blocking=True)
+                if vae_enc is not None:
+                    if bn_mean is None:
+                        z0 = vae_enc(z0.to(device, non_blocking=True))
+                    else:
+                        with torch.no_grad(), torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+                            x_px = z0.to(device, dtype=amp_dtype, non_blocking=True).mul_(1.0 / 127.5).sub_(1.0)
+                            z32 = vae_enc.encode(x_px).latent_dist.mode()
+                        z0 = (patchify_flux2_latents(z32.float()) - bn_mean) / bn_std
+                else:
+                    z0 = z0.to(device, dtype=torch.float32, non_blocking=True)
                 pos_map = pos_map.to(device, non_blocking=True)
                 log_ar = log_ar.to(device, non_blocking=True)
                 ctx = encode_hdm_tokens(pad_token_id, te, z0.size(0), input_ids, attention_mask, non_empty_idx, device, amp_dtype, ctx_dim)
             else:
                 z0, pos_map, log_ar, caps = batch_item
-                z0 = z0.to(device, dtype=torch.float32, non_blocking=True)
+                if vae_enc is not None:
+                    if bn_mean is None:
+                        z0 = vae_enc(z0.to(device, non_blocking=True))
+                    else:
+                        with torch.no_grad(), torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+                            x_px = z0.to(device, dtype=amp_dtype, non_blocking=True).mul_(1.0 / 127.5).sub_(1.0)
+                            z32 = vae_enc.encode(x_px).latent_dist.mode()
+                        z0 = (patchify_flux2_latents(z32.float()) - bn_mean) / bn_std
+                else:
+                    z0 = z0.to(device, dtype=torch.float32, non_blocking=True)
                 pos_map = pos_map.to(device, non_blocking=True)
                 log_ar = log_ar.to(device, non_blocking=True)
                 ctx = encode_hdm_text(tokenizer, te, caps, device, amp_dtype, args.max_txt_len, ctx_dim, pad_mult=pad_mult)
 
             noise = torch.randn_like(z0)
-            t = sample_timesteps(z0.size(0), step, args.steps, args.timestep_schedule, device, moss_phase=args.moss_phase)
+            if args.patch_forcing:
+                t_pf_max_ov = None
+                if args.pf_use_moss_tmax:
+                    t_moss = sample_timesteps(
+                        z0.size(0), step, args.steps, args.timestep_schedule, device,
+                        moss_phase=args.moss_phase, ln_mean=args.ln_mean, ln_std=args.ln_std,
+                    )
+                    t_pf_max_ov = 1.0 - t_moss.view(-1)
+                t = sample_ltg_timesteps(
+                    z0.size(0), z0.size(2), z0.size(3), device,
+                    loc=args.pf_ltg_loc, scale=args.pf_ltg_scale, std=args.pf_ltg_std,
+                    t_pf_max_override=t_pf_max_ov,
+                )
+            else:
+                t = sample_timesteps(
+                    z0.size(0),
+                    step,
+                    args.steps,
+                    args.timestep_schedule,
+                    device,
+                    moss_phase=args.moss_phase,
+                    ln_mean=args.ln_mean,
+                    ln_std=args.ln_std,
+                )
             z_t = (1.0 - t) * z0 + t * noise
             v_target = noise - z0
 
             sync_ctx = model.no_sync() if (is_ddp and micro < args.grad_accum - 1) else torch.enable_grad()
             with sync_ctx:
                 with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
-                    v_pred = model(z_t.to(amp_dtype), t.view(-1), ctx=ctx, pos_map=pos_map, addon_info=log_ar)
-                    loss = F.mse_loss(v_pred.float(), v_target)
+                    if args.patch_forcing:
+                        v_pred, logvar = model(
+                            z_t.to(amp_dtype), t.squeeze(1), ctx=ctx, pos_map=pos_map, addon_info=log_ar, return_logvar=True
+                        )
+                        fm_loss = F.mse_loss(v_pred.float(), v_target)
+                        nll_loss = patch_forcing_nll_loss(v_pred, v_target, logvar)
+                        loss = fm_loss + float(args.pf_nll_weight) * nll_loss
+                    else:
+                        v_pred = model(z_t.to(amp_dtype), t.view(-1), ctx=ctx, pos_map=pos_map, addon_info=log_ar)
+                        loss = F.mse_loss(v_pred.float(), v_target)
                 (loss * inv_ga).backward()
-            loss_acc_gpu.add_(loss.detach() * inv_ga)
+            loss_acc_gpu.add_(fm_loss.detach() * inv_ga if args.patch_forcing else loss.detach() * inv_ga)
 
         gn_t = torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
         for _, opt, _ in opts:

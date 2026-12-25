@@ -326,6 +326,123 @@ def _grouped_gemm_nn_persistent_kernel(
 
 
 @triton.jit
+def _grouped_gemm_nn_swiglu_bwd_persistent_kernel(
+    dy_ptr,
+    w_ptr,
+    gu_ptr,
+    dgu_ptr,
+    offs_ptr,
+    stride_dym,
+    stride_dyn,
+    stride_we,
+    stride_wn,
+    stride_wh,
+    stride_gum,
+    stride_gun,
+    stride_dgum,
+    stride_dgun,
+    E: tl.constexpr,
+    N: tl.constexpr,
+    H: tl.constexpr,
+    CUS_PER_XCD: tl.constexpr,
+    NUM_XCDS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    GROUP_SIZE_M: tl.constexpr,
+    SILU_SCALE: tl.constexpr,
+    EVEN_N: tl.constexpr,
+    EVEN_H: tl.constexpr,
+):
+    """
+    Fused w_down_exp dX + SwiGLU backward:
+      dh[start:end, :] = dY[start:end, :] @ W2[e, :, :]  (kept in registers!)
+      g, u = gu[start:end, :H], gu[start:end, H:]
+      dgu[:, :H], dgu[:, H:] = swiglu_bwd(dh, g, u)
+    Eliminates writing & re-reading dh [M, H] (~620 MB/layer) from HBM and eliminates a kernel launch.
+    """
+    raw_pid = tl.program_id(0)
+    xcd = raw_pid % NUM_XCDS
+    cu_in_xcd = raw_pid // NUM_XCDS
+
+    num_h_tiles = tl.cdiv(H, BLOCK_H)
+    tile_idx = cu_in_xcd
+    accum_tiles = 0
+
+    for e_local in range(E // NUM_XCDS):
+        e = e_local * NUM_XCDS + xcd
+        start = 0 if e == 0 else tl.load(offs_ptr + e - 1)
+        end = tl.load(offs_ptr + e)
+        m_e = end - start
+        if m_e > 0:
+            num_m_tiles = tl.cdiv(m_e, BLOCK_M)
+            num_e_tiles = num_m_tiles * num_h_tiles
+            next_accum = accum_tiles + num_e_tiles
+
+            while tile_idx < next_accum:
+                local_tile = tile_idx - accum_tiles
+                num_pid_in_group = GROUP_SIZE_M * num_h_tiles
+                group_id = local_tile // num_pid_in_group
+                first_pid_m = group_id * GROUP_SIZE_M
+                group_size_m = tl.minimum(num_m_tiles - first_pid_m, GROUP_SIZE_M)
+                rem = local_tile % num_pid_in_group
+                pid_m = first_pid_m + (rem % group_size_m)
+                pid_h = rem // group_size_m
+
+                offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+                offs_h = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
+                offs_n = tl.arange(0, BLOCK_N)
+                mask_m = offs_m < m_e
+                mask_h = offs_h < H
+
+                acc_dh = tl.zeros((BLOCK_M, BLOCK_H), dtype=tl.float32)
+                dy_base = dy_ptr + (start + offs_m[:, None]) * stride_dym
+                w_base = w_ptr + e * stride_we + offs_h[None, :] * stride_wh
+
+                for n0 in range(0, N, BLOCK_N):
+                    n_idx = n0 + offs_n
+                    if EVEN_N:
+                        a = tl.load(dy_base + n_idx[None, :] * stride_dyn, mask=mask_m[:, None], other=0.0)
+                        if EVEN_H:
+                            b = tl.load(w_base + n_idx[:, None] * stride_wn)
+                        else:
+                            b = tl.load(w_base + n_idx[:, None] * stride_wn, mask=mask_h[None, :], other=0.0)
+                    else:
+                        mask_n = n_idx < N
+                        a = tl.load(dy_base + n_idx[None, :] * stride_dyn, mask=mask_m[:, None] & mask_n[None, :], other=0.0)
+                        b = tl.load(w_base + n_idx[:, None] * stride_wn, mask=mask_n[:, None] & mask_h[None, :], other=0.0)
+                    acc_dh = tl.dot(a, b, acc_dh)
+
+                # Cast dh to bf16-equivalent? Keep FP32 for higher precision (matches bf16 dh within ~1e-3)
+                gu_row = gu_ptr + (start + offs_m[:, None]) * stride_gum
+                dgu_row = dgu_ptr + (start + offs_m[:, None]) * stride_dgum
+                if EVEN_H:
+                    g = tl.load(gu_row + offs_h[None, :] * stride_gun, mask=mask_m[:, None], other=0.0).to(tl.float32)
+                    u = tl.load(gu_row + (H + offs_h[None, :]) * stride_gun, mask=mask_m[:, None], other=0.0).to(tl.float32)
+                else:
+                    m2d = mask_m[:, None] & mask_h[None, :]
+                    g = tl.load(gu_row + offs_h[None, :] * stride_gun, mask=m2d, other=0.0).to(tl.float32)
+                    u = tl.load(gu_row + (H + offs_h[None, :]) * stride_gun, mask=m2d, other=0.0).to(tl.float32)
+
+                sig = tl.sigmoid(g)
+                silu_g = g * sig * SILU_SCALE
+                dg = acc_dh * u * sig * (1.0 + g * (1.0 - sig)) * SILU_SCALE
+                du = acc_dh * silu_g
+
+                if EVEN_H:
+                    tl.store(dgu_row + offs_h[None, :] * stride_dgun, dg.to(dgu_ptr.dtype.element_ty), mask=mask_m[:, None])
+                    tl.store(dgu_row + (H + offs_h[None, :]) * stride_dgun, du.to(dgu_ptr.dtype.element_ty), mask=mask_m[:, None])
+                else:
+                    m2d = mask_m[:, None] & mask_h[None, :]
+                    tl.store(dgu_row + offs_h[None, :] * stride_dgun, dg.to(dgu_ptr.dtype.element_ty), mask=m2d)
+                    tl.store(dgu_row + (H + offs_h[None, :]) * stride_dgun, du.to(dgu_ptr.dtype.element_ty), mask=m2d)
+
+                tile_idx += CUS_PER_XCD
+
+            accum_tiles = next_accum
+
+
+@triton.jit
 def _grouped_gemm_dw_kernel(
     dy_ptr,
     x_ptr,
@@ -348,6 +465,8 @@ def _grouped_gemm_dw_kernel(
     BLOCK_K: tl.constexpr,
     BLOCK_M: tl.constexpr,
     HAS_SCALE: tl.constexpr,
+    EVEN_N: tl.constexpr,
+    EVEN_K: tl.constexpr,
 ):
     """
     XCD-swizzled coalesced grouped GEMM for dW: dW[e, :, :] = (dY[start:end, :]^T @ X[start:end, :]) * scale
@@ -383,22 +502,37 @@ def _grouped_gemm_dw_kernel(
         end_full = start + (m_e // BLOCK_M) * BLOCK_M
         while m0 < end_full:
             m_idx = m0 + offs_m
-            a_t = tl.load(dy_base + m_idx[:, None] * stride_dym, mask=mask_n[None, :], other=0.0)
-            b = tl.load(x_base + m_idx[:, None] * stride_xm, mask=mask_k[None, :], other=0.0)
+            if EVEN_N:
+                a_t = tl.load(dy_base + m_idx[:, None] * stride_dym)
+            else:
+                a_t = tl.load(dy_base + m_idx[:, None] * stride_dym, mask=mask_n[None, :], other=0.0)
+            if EVEN_K:
+                b = tl.load(x_base + m_idx[:, None] * stride_xm)
+            else:
+                b = tl.load(x_base + m_idx[:, None] * stride_xm, mask=mask_k[None, :], other=0.0)
             acc = tl.dot(tl.trans(a_t), b, acc)
             m0 += BLOCK_M
         if m0 < end:
             m_idx = m0 + offs_m
             mask_m = m_idx < end
-            a_t = tl.load(dy_base + m_idx[:, None] * stride_dym, mask=mask_m[:, None] & mask_n[None, :], other=0.0)
-            b = tl.load(x_base + m_idx[:, None] * stride_xm, mask=mask_m[:, None] & mask_k[None, :], other=0.0)
+            if EVEN_N:
+                a_t = tl.load(dy_base + m_idx[:, None] * stride_dym, mask=mask_m[:, None], other=0.0)
+            else:
+                a_t = tl.load(dy_base + m_idx[:, None] * stride_dym, mask=mask_m[:, None] & mask_n[None, :], other=0.0)
+            if EVEN_K:
+                b = tl.load(x_base + m_idx[:, None] * stride_xm, mask=mask_m[:, None], other=0.0)
+            else:
+                b = tl.load(x_base + m_idx[:, None] * stride_xm, mask=mask_m[:, None] & mask_k[None, :], other=0.0)
             acc = tl.dot(tl.trans(a_t), b, acc)
 
         if HAS_SCALE:
             acc = acc * tl.load(scale_ptr)
 
     dw_ptrs = dw_ptr + e * stride_dwe + offs_n[:, None] * stride_dwn + offs_k[None, :] * stride_dwk
-    tl.store(dw_ptrs, acc.to(dw_ptr.dtype.element_ty), mask=mask_n[:, None] & mask_k[None, :])
+    if EVEN_N and EVEN_K:
+        tl.store(dw_ptrs, acc.to(dw_ptr.dtype.element_ty))
+    else:
+        tl.store(dw_ptrs, acc.to(dw_ptr.dtype.element_ty), mask=mask_n[:, None] & mask_k[None, :])
 
 
 def _get_num_sms(device: torch.device) -> int:
@@ -534,9 +668,9 @@ class _TritonGroupedLinearFn(torch.autograd.Function):
                     w.stride(0), w.stride(1), w.stride(2),
                     dx.stride(0), dx.stride(1),
                     E=E, N=N, K=K, CUS_PER_XCD=cus_per_xcd, NUM_XCDS=num_xcds,
-                    BLOCK_M=256, BLOCK_K=128, BLOCK_N=64, GROUP_SIZE_M=8,
+                    BLOCK_M=128, BLOCK_K=128, BLOCK_N=128, GROUP_SIZE_M=8,
                     HAS_SCALE=False,
-                    EVEN_N=(N % 64 == 0), EVEN_K=(K % 128 == 0),
+                    EVEN_N=(N % 128 == 0), EVEN_K=(K % 128 == 0),
                     num_warps=8, num_stages=2, **extra,
                 )
 
@@ -544,7 +678,7 @@ class _TritonGroupedLinearFn(torch.autograd.Function):
             dw = torch.empty((E, N, K), device=w.device, dtype=w.dtype)
             BLOCK_N = 128
             BLOCK_K = 128
-            BLOCK_M = 64
+            BLOCK_M = 128
             nt = triton.cdiv(N, BLOCK_N)
             kt = triton.cdiv(K, BLOCK_K)
             _grouped_gemm_dw_kernel[(E * nt * kt,)](
@@ -556,6 +690,7 @@ class _TritonGroupedLinearFn(torch.autograd.Function):
                 NUM_N_TILES=nt, NUM_K_TILES=kt, NUM_XCDS=num_xcds,
                 BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K, BLOCK_M=BLOCK_M,
                 HAS_SCALE=False,
+                EVEN_N=(N % BLOCK_N == 0), EVEN_K=(K % BLOCK_K == 0),
                 num_warps=4, num_stages=2, **extra,
             )
 
@@ -587,9 +722,9 @@ class _TritonGroupedLinearSwiGLUFn(torch.autograd.Function):
                 gu.stride(0), gu.stride(1),
                 h_out.stride(0), h_out.stride(1),
                 E=E, H=H, K=K, CUS_PER_XCD=cus_per_xcd, NUM_XCDS=num_xcds,
-                BLOCK_M=256, BLOCK_H=64, BLOCK_K=64, GROUP_SIZE_M=8,
+                BLOCK_M=128, BLOCK_H=64, BLOCK_K=128, GROUP_SIZE_M=8,
                 SILU_SCALE=silu_scale,
-                EVEN_K=(K % 64 == 0), EVEN_H=(H % 64 == 0),
+                EVEN_K=(K % 128 == 0), EVEN_H=(H % 64 == 0),
                 num_warps=8, num_stages=2, **_cdna3_kwargs(),
             )
 
@@ -629,9 +764,9 @@ class _TritonGroupedLinearSwiGLUFn(torch.autograd.Function):
                     w.stride(0), w.stride(1), w.stride(2),
                     dx.stride(0), dx.stride(1),
                     E=E, N=two_H, K=K, CUS_PER_XCD=cus_per_xcd, NUM_XCDS=num_xcds,
-                    BLOCK_M=256, BLOCK_K=128, BLOCK_N=64, GROUP_SIZE_M=8,
+                    BLOCK_M=128, BLOCK_K=128, BLOCK_N=128, GROUP_SIZE_M=8,
                     HAS_SCALE=False,
-                    EVEN_N=(two_H % 64 == 0), EVEN_K=(K % 128 == 0),
+                    EVEN_N=(two_H % 128 == 0), EVEN_K=(K % 128 == 0),
                     num_warps=8, num_stages=2, **extra,
                 )
 
@@ -639,7 +774,7 @@ class _TritonGroupedLinearSwiGLUFn(torch.autograd.Function):
             dw = torch.empty((E, two_H, K), device=w.device, dtype=w.dtype)
             BLOCK_N = 128
             BLOCK_K = 128
-            BLOCK_M = 64
+            BLOCK_M = 128
             nt = triton.cdiv(two_H, BLOCK_N)
             kt = triton.cdiv(K, BLOCK_K)
             _grouped_gemm_dw_kernel[(E * nt * kt,)](
@@ -651,10 +786,160 @@ class _TritonGroupedLinearSwiGLUFn(torch.autograd.Function):
                 NUM_N_TILES=nt, NUM_K_TILES=kt, NUM_XCDS=num_xcds,
                 BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K, BLOCK_M=BLOCK_M,
                 HAS_SCALE=False,
+                EVEN_N=(two_H % BLOCK_N == 0), EVEN_K=(K % BLOCK_K == 0),
                 num_warps=4, num_stages=2, **extra,
             )
 
         return dx, dw, None, None
+
+
+class _TritonMoEFFNSwiGLUFn(torch.autograd.Function):
+    """
+    Fully fused BF16 MoE SwiGLU FFN:
+      Forward:  gu, h_e = fused_gemm_swiglu(x, w1, offs); out = gemm(h_e, w2, offs)
+      Backward: dw2 = dout^T @ h_e; dgu = fused_gemm_swiglu_bwd(dout, w2, gu); dx = dgu @ w1; dw1 = dgu^T @ x
+    Eliminates dh_e [M, H] HBM allocation/round-trip (~120 GB/step) and aligns H=576 tiles to BLOCK=64.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        offs: torch.Tensor,
+        mp_silu: bool = False,
+    ) -> torch.Tensor:
+        x = x.contiguous()
+        w1 = w1.contiguous()
+        w2 = w2.contiguous()
+        offs = offs.contiguous()
+        M, K = x.shape
+        E, two_H, Kw1 = w1.shape
+        Ew2, Nw2, Hw2 = w2.shape
+        assert Kw1 == K and two_H % 2 == 0 and Ew2 == E and Nw2 == K and Hw2 == two_H // 2
+        H = Hw2
+        silu_scale = (1.0 / 0.596) if mp_silu else 1.0
+
+        gu = torch.empty((M, two_H), device=x.device, dtype=x.dtype)
+        h_e = torch.empty((M, H), device=x.device, dtype=x.dtype)
+        out = torch.empty((M, K), device=x.device, dtype=x.dtype)
+        if M > 0:
+            num_sms, num_xcds, cus_per_xcd = _xcd_topology(x.device, E)
+            extra = _cdna3_kwargs()
+            _grouped_gemm_nt_swiglu_persistent_kernel[(num_sms,)](
+                x, w1, gu, h_e, offs,
+                x.stride(0), x.stride(1),
+                w1.stride(0), w1.stride(1), w1.stride(2),
+                gu.stride(0), gu.stride(1),
+                h_e.stride(0), h_e.stride(1),
+                E=E, H=H, K=K, CUS_PER_XCD=cus_per_xcd, NUM_XCDS=num_xcds,
+                BLOCK_M=128, BLOCK_H=64, BLOCK_K=128, GROUP_SIZE_M=8,
+                SILU_SCALE=silu_scale,
+                EVEN_K=(K % 128 == 0), EVEN_H=(H % 64 == 0),
+                num_warps=8, num_stages=2, **extra,
+            )
+            _grouped_gemm_nt_persistent_kernel[(num_sms,)](
+                h_e, w2, out, offs, offs,
+                h_e.stride(0), h_e.stride(1),
+                w2.stride(0), w2.stride(1), w2.stride(2),
+                out.stride(0), out.stride(1),
+                E=E, N=K, K=H, CUS_PER_XCD=cus_per_xcd, NUM_XCDS=num_xcds,
+                BLOCK_M=256, BLOCK_N=128, BLOCK_K=64, GROUP_SIZE_M=8,
+                HAS_SCALE=False,
+                EVEN_K=(H % 64 == 0), EVEN_N=(K % 128 == 0),
+                num_warps=8, num_stages=2, **extra,
+            )
+
+        ctx.save_for_backward(x, w1, w2, offs, gu, h_e)
+        ctx.silu_scale = silu_scale
+        return out
+
+    @staticmethod
+    def backward(ctx, dout: torch.Tensor):
+        x, w1, w2, offs, gu, h_e = ctx.saved_tensors
+        dout = dout.contiguous()
+        M, K = x.shape
+        E, two_H, _ = w1.shape
+        H = two_H // 2
+        extra = _cdna3_kwargs()
+        num_sms, num_xcds, cus_per_xcd = _xcd_topology(x.device, E)
+
+        dw2 = None
+        if ctx.needs_input_grad[2]:
+            dw2 = torch.empty((E, K, H), device=w2.device, dtype=w2.dtype)
+            BLOCK_N = 128
+            BLOCK_K = 128
+            BLOCK_M = 128
+            nt = triton.cdiv(K, BLOCK_N)
+            kt = triton.cdiv(H, BLOCK_K)
+            _grouped_gemm_dw_kernel[(E * nt * kt,)](
+                dout, h_e, dw2, offs, offs,
+                dout.stride(0), dout.stride(1),
+                h_e.stride(0), h_e.stride(1),
+                dw2.stride(0), dw2.stride(1), dw2.stride(2),
+                N=K, K=H,
+                NUM_N_TILES=nt, NUM_K_TILES=kt, NUM_XCDS=num_xcds,
+                BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K, BLOCK_M=BLOCK_M,
+                HAS_SCALE=False,
+                EVEN_N=(K % BLOCK_N == 0), EVEN_K=(H % BLOCK_K == 0),
+                num_warps=4, num_stages=2, **extra,
+            )
+
+        dx = None
+        dw1 = None
+        if ctx.needs_input_grad[0] or ctx.needs_input_grad[1]:
+            dgu = torch.empty_like(gu)
+            if M > 0:
+                _grouped_gemm_nn_swiglu_bwd_persistent_kernel[(num_sms,)](
+                    dout, w2, gu, dgu, offs,
+                    dout.stride(0), dout.stride(1),
+                    w2.stride(0), w2.stride(1), w2.stride(2),
+                    gu.stride(0), gu.stride(1),
+                    dgu.stride(0), dgu.stride(1),
+                    E=E, N=K, H=H, CUS_PER_XCD=cus_per_xcd, NUM_XCDS=num_xcds,
+                    BLOCK_M=128, BLOCK_H=64, BLOCK_N=128, GROUP_SIZE_M=8,
+                    SILU_SCALE=ctx.silu_scale,
+                    EVEN_N=(K % 128 == 0), EVEN_H=(H % 64 == 0),
+                    num_warps=8, num_stages=2, **extra,
+                )
+
+            if ctx.needs_input_grad[0]:
+                dx = torch.empty((M, K), device=x.device, dtype=x.dtype)
+                if M > 0:
+                    _grouped_gemm_nn_persistent_kernel[(num_sms,)](
+                        dgu, w1, dx, offs, offs,
+                        dgu.stride(0), dgu.stride(1),
+                        w1.stride(0), w1.stride(1), w1.stride(2),
+                        dx.stride(0), dx.stride(1),
+                        E=E, N=two_H, K=K, CUS_PER_XCD=cus_per_xcd, NUM_XCDS=num_xcds,
+                        BLOCK_M=128, BLOCK_K=128, BLOCK_N=128, GROUP_SIZE_M=8,
+                        HAS_SCALE=False,
+                        EVEN_N=(two_H % 128 == 0), EVEN_K=(K % 128 == 0),
+                        num_warps=8, num_stages=2, **extra,
+                    )
+
+            if ctx.needs_input_grad[1]:
+                dw1 = torch.empty((E, two_H, K), device=w1.device, dtype=w1.dtype)
+                BLOCK_N = 128
+                BLOCK_K = 128
+                BLOCK_M = 128
+                nt = triton.cdiv(two_H, BLOCK_N)
+                kt = triton.cdiv(K, BLOCK_K)
+                _grouped_gemm_dw_kernel[(E * nt * kt,)](
+                    dgu, x, dw1, offs, offs,
+                    dgu.stride(0), dgu.stride(1),
+                    x.stride(0), x.stride(1),
+                    dw1.stride(0), dw1.stride(1), dw1.stride(2),
+                    N=two_H, K=K,
+                    NUM_N_TILES=nt, NUM_K_TILES=kt, NUM_XCDS=num_xcds,
+                    BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K, BLOCK_M=BLOCK_M,
+                    HAS_SCALE=False,
+                    EVEN_N=(two_H % BLOCK_N == 0), EVEN_K=(K % BLOCK_K == 0),
+                    num_warps=4, num_stages=2, **extra,
+                )
+
+        return dx, dw1, dw2, None, None
 
 
 class _TritonGroupedLinearFP8Fn(torch.autograd.Function):
@@ -744,6 +1029,7 @@ class _TritonGroupedLinearFP8Fn(torch.autograd.Function):
                 NUM_N_TILES=nt, NUM_K_TILES=kt, NUM_XCDS=num_xcds,
                 BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K, BLOCK_M=BLOCK_M,
                 HAS_SCALE=True,
+                EVEN_N=(N % BLOCK_N == 0), EVEN_K=(K % BLOCK_K == 0),
                 num_warps=4, num_stages=2, **extra,
             )
 
@@ -771,6 +1057,17 @@ def triton_grouped_linear_swiglu(
 ) -> torch.Tensor:
     """Fused BF16 w_gate_up Grouped GEMM + SwiGLU activation."""
     return _TritonGroupedLinearSwiGLUFn.apply(x, w, offs, mp_silu)
+
+
+def triton_moe_ffn_swiglu(
+    x: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    offs: torch.Tensor,
+    mp_silu: bool = False,
+) -> torch.Tensor:
+    """Fully fused BF16 MoE SwiGLU FFN (fused fwd SwiGLU + fused bwd w2_dx+SwiGLU + 576-aligned dW)."""
+    return _TritonMoEFFNSwiGLUFn.apply(x, w1, w2, offs, mp_silu)
 
 
 @triton.jit
@@ -835,20 +1132,29 @@ def _moe_permute_bwd_kernel(
     TOP_K: tl.constexpr,
     D: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    ROWS_PER_CTA: tl.constexpr,
 ):
     """Zero-atomic backward for permute: dz[t] = sum_{k=0..K-1} dz_sorted[inv_order[t, k]]."""
-    t = tl.program_id(0)
-    if t >= M_tok:
-        return
+    pid = tl.program_id(0)
+    t_base = pid * ROWS_PER_CTA
     offs_d = tl.arange(0, BLOCK_D)
     mask_d = offs_d < D
-    acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
-    base_inv = inv_order_ptr + t * TOP_K
-    for k in tl.static_range(TOP_K):
-        slot = tl.load(base_inv + k)
-        v = tl.load(dz_sorted_ptr + slot * D + offs_d, mask=mask_d, other=0.0).to(tl.float32)
-        acc += v
-    tl.store(dz_ptr + t * D + offs_d, acc.to(dz_ptr.dtype.element_ty), mask=mask_d)
+    for r in tl.static_range(ROWS_PER_CTA):
+        t = t_base + r
+        if t < M_tok:
+            acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+            base_inv = inv_order_ptr + t * TOP_K
+            for k in tl.static_range(TOP_K):
+                slot = tl.load(base_inv + k)
+                if D == BLOCK_D:
+                    v = tl.load(dz_sorted_ptr + slot * D + offs_d).to(tl.float32)
+                else:
+                    v = tl.load(dz_sorted_ptr + slot * D + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+                acc += v
+            if D == BLOCK_D:
+                tl.store(dz_ptr + t * D + offs_d, acc.to(dz_ptr.dtype.element_ty))
+            else:
+                tl.store(dz_ptr + t * D + offs_d, acc.to(dz_ptr.dtype.element_ty), mask=mask_d)
 
 
 class _TritonMoEPermuteFn(torch.autograd.Function):
@@ -881,8 +1187,10 @@ class _TritonMoEPermuteFn(torch.autograd.Function):
         BLOCK_D = triton.next_power_of_2(D)
         dz = torch.empty((M_tok, D), device=dz_sorted.device, dtype=dz_sorted.dtype)
         if M_tok > 0:
-            _moe_permute_bwd_kernel[(M_tok,)](
-                dz_sorted, inv_order, dz, M_tok, TOP_K=ctx.top_k, D=D, BLOCK_D=BLOCK_D, num_warps=4
+            rows = 4 if (_is_rocm() and BLOCK_D <= 512) else 1
+            nw = 1 if (_is_rocm() and BLOCK_D <= 512) else 4
+            _moe_permute_bwd_kernel[(triton.cdiv(M_tok, rows),)](
+                dz_sorted, inv_order, dz, M_tok, TOP_K=ctx.top_k, D=D, BLOCK_D=BLOCK_D, ROWS_PER_CTA=rows, num_warps=nw
             )
         return dz, None, None, None
 
@@ -973,22 +1281,31 @@ def _moe_weighted_unpermute_fwd_kernel(
     TOP_K: tl.constexpr,
     D: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    ROWS_PER_CTA: tl.constexpr,
 ):
     """Zero-atomic weighted scatter-add: y[t] = sum_{k=0..K-1} out_sorted[inv_order[t, k]] * weights[t, k]."""
-    t = tl.program_id(0)
-    if t >= M_tok:
-        return
+    pid = tl.program_id(0)
+    t_base = pid * ROWS_PER_CTA
     offs_d = tl.arange(0, BLOCK_D)
     mask_d = offs_d < D
-    acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
-    base_inv = inv_order_ptr + t * TOP_K
-    base_w = weights_ptr + t * TOP_K
-    for k in tl.static_range(TOP_K):
-        slot = tl.load(base_inv + k)
-        wk = tl.load(base_w + k).to(tl.float32)
-        v = tl.load(out_sorted_ptr + slot * D + offs_d, mask=mask_d, other=0.0).to(tl.float32)
-        acc += v * wk
-    tl.store(y_ptr + t * D + offs_d, acc.to(y_ptr.dtype.element_ty), mask=mask_d)
+    for r in tl.static_range(ROWS_PER_CTA):
+        t = t_base + r
+        if t < M_tok:
+            acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+            base_inv = inv_order_ptr + t * TOP_K
+            base_w = weights_ptr + t * TOP_K
+            for k in tl.static_range(TOP_K):
+                slot = tl.load(base_inv + k)
+                wk = tl.load(base_w + k).to(tl.float32)
+                if D == BLOCK_D:
+                    v = tl.load(out_sorted_ptr + slot * D + offs_d).to(tl.float32)
+                else:
+                    v = tl.load(out_sorted_ptr + slot * D + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+                acc += v * wk
+            if D == BLOCK_D:
+                tl.store(y_ptr + t * D + offs_d, acc.to(y_ptr.dtype.element_ty))
+            else:
+                tl.store(y_ptr + t * D + offs_d, acc.to(y_ptr.dtype.element_ty), mask=mask_d)
 
 
 @triton.jit
@@ -1003,24 +1320,34 @@ def _moe_weighted_unpermute_bwd_kernel(
     TOP_K: tl.constexpr,
     D: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    ROWS_PER_CTA: tl.constexpr,
 ):
     """Zero-atomic backward: dout_sorted[slot] = dy[t] * w[t,k], dweights[t,k] = dot(dy[t], out_sorted[slot])."""
-    t = tl.program_id(0)
-    if t >= M_tok:
-        return
+    pid = tl.program_id(0)
+    t_base = pid * ROWS_PER_CTA
     offs_d = tl.arange(0, BLOCK_D)
     mask_d = offs_d < D
-    dy = tl.load(dy_ptr + t * D + offs_d, mask=mask_d, other=0.0).to(tl.float32)
-    base_inv = inv_order_ptr + t * TOP_K
-    base_w = weights_ptr + t * TOP_K
-    base_dw = dweights_ptr + t * TOP_K
-    for k in tl.static_range(TOP_K):
-        slot = tl.load(base_inv + k)
-        wk = tl.load(base_w + k).to(tl.float32)
-        tl.store(dout_sorted_ptr + slot * D + offs_d, (dy * wk).to(dout_sorted_ptr.dtype.element_ty), mask=mask_d)
-        o = tl.load(out_sorted_ptr + slot * D + offs_d, mask=mask_d, other=0.0).to(tl.float32)
-        dwk = tl.sum(dy * o, axis=0)
-        tl.store(base_dw + k, dwk.to(dweights_ptr.dtype.element_ty))
+    for r in tl.static_range(ROWS_PER_CTA):
+        t = t_base + r
+        if t < M_tok:
+            if D == BLOCK_D:
+                dy = tl.load(dy_ptr + t * D + offs_d).to(tl.float32)
+            else:
+                dy = tl.load(dy_ptr + t * D + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+            base_inv = inv_order_ptr + t * TOP_K
+            base_w = weights_ptr + t * TOP_K
+            base_dw = dweights_ptr + t * TOP_K
+            for k in tl.static_range(TOP_K):
+                slot = tl.load(base_inv + k)
+                wk = tl.load(base_w + k).to(tl.float32)
+                if D == BLOCK_D:
+                    tl.store(dout_sorted_ptr + slot * D + offs_d, (dy * wk).to(dout_sorted_ptr.dtype.element_ty))
+                    o = tl.load(out_sorted_ptr + slot * D + offs_d).to(tl.float32)
+                else:
+                    tl.store(dout_sorted_ptr + slot * D + offs_d, (dy * wk).to(dout_sorted_ptr.dtype.element_ty), mask=mask_d)
+                    o = tl.load(out_sorted_ptr + slot * D + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+                dwk = tl.sum(dy * o, axis=0)
+                tl.store(base_dw + k, dwk.to(dweights_ptr.dtype.element_ty))
 
 
 class _TritonMoEWeightedUnpermuteFn(torch.autograd.Function):
@@ -1035,8 +1362,10 @@ class _TritonMoEWeightedUnpermuteFn(torch.autograd.Function):
         BLOCK_D = triton.next_power_of_2(D)
         y = torch.empty((M_tok, D), device=out_sorted.device, dtype=out_sorted.dtype)
         if M_tok > 0:
-            _moe_weighted_unpermute_fwd_kernel[(M_tok,)](
-                out_sorted, weights, inv_order, y, M_tok, TOP_K=top_k, D=D, BLOCK_D=BLOCK_D, num_warps=4
+            rows = 4 if (_is_rocm() and BLOCK_D <= 512) else 1
+            nw = 1 if (_is_rocm() and BLOCK_D <= 512) else 4
+            _moe_weighted_unpermute_fwd_kernel[(triton.cdiv(M_tok, rows),)](
+                out_sorted, weights, inv_order, y, M_tok, TOP_K=top_k, D=D, BLOCK_D=BLOCK_D, ROWS_PER_CTA=rows, num_warps=nw
             )
         ctx.save_for_backward(out_sorted, weights, inv_order)
         ctx.top_k = top_k
@@ -1052,9 +1381,11 @@ class _TritonMoEWeightedUnpermuteFn(torch.autograd.Function):
         dout_sorted = torch.empty_like(out_sorted)
         dweights = torch.empty_like(weights)
         if M_tok > 0:
-            _moe_weighted_unpermute_bwd_kernel[(M_tok,)](
+            rows = 4 if (_is_rocm() and BLOCK_D <= 512) else 1
+            nw = 1 if (_is_rocm() and BLOCK_D <= 512) else 4
+            _moe_weighted_unpermute_bwd_kernel[(triton.cdiv(M_tok, rows),)](
                 dy, out_sorted, weights, inv_order, dout_sorted, dweights,
-                M_tok, TOP_K=top_k, D=D, BLOCK_D=BLOCK_D, num_warps=4
+                M_tok, TOP_K=top_k, D=D, BLOCK_D=BLOCK_D, ROWS_PER_CTA=rows, num_warps=nw
             )
         return dout_sorted, dweights, None
 
