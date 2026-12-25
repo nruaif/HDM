@@ -481,7 +481,6 @@ def main():
             toks = tokenizer(caps_b + [""] * n, padding=True, truncation=True, max_length=args.max_txt_len, return_tensors="pt")
             with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype):
                 ctx_both = te(toks["input_ids"].to(device), toks["attention_mask"].to(device)).to(amp_dtype)
-            ctx_both[n:].zero_()
 
             gen = torch.Generator(device=device).manual_seed(args.seed + rank_global_start + s)
             z = torch.randn((n, 128, 32, 32), device=device, dtype=torch.float32, generator=gen)

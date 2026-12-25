@@ -32,6 +32,7 @@ from pathlib import Path
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from diffusers import AutoencoderKLFlux2
 from huggingface_hub import hf_hub_download
 from PIL import Image
@@ -82,15 +83,34 @@ def _load_model_modules(repo_id: str, hf_token: str | None = None):
 
 
 class MultiLayerTextEncoder(nn.Module):
+    """Concatenates selected Qwen3 layers (RMSNorm on intermediate layers, native final RMSNorm on last)."""
+
     def __init__(self, model: nn.Module, layers: list[int]):
         super().__init__()
         self.model = model
-        self.layers = layers
+        self.layers = list(layers)
+        self.num_layers = int(model.config.num_hidden_layers)
+        self.need_hidden = any(l_idx != self.num_layers for l_idx in self.layers)
 
     @torch.no_grad()
     def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
-        out = self.model(input_ids=input_ids, attention_mask=attention_mask, output_hidden_states=True)
-        return torch.cat([out.hidden_states[i] for i in self.layers], dim=-1)
+        out = self.model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            output_hidden_states=self.need_hidden,
+            return_dict=True,
+        )
+        if not self.need_hidden and len(self.layers) == 1:
+            return out.last_hidden_state
+        hs = out.hidden_states
+        chunks = []
+        for l_idx in self.layers:
+            if l_idx == self.num_layers:
+                chunks.append(out.last_hidden_state)
+            else:
+                h = hs[l_idx]
+                chunks.append(F.rms_norm(h, (h.size(-1),), eps=1e-6))
+        return torch.cat(chunks, dim=-1)
 
 
 def unpatchify_flux2_latents(z128: torch.Tensor) -> torch.Tensor:
@@ -182,8 +202,6 @@ def main():
     toks = tokenizer([args.prompt, args.neg_prompt], padding=True, truncation=True, max_length=args.max_txt_len, return_tensors="pt")
     with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
         ctx_both = te(toks["input_ids"].to(device), toks["attention_mask"].to(device)).to(amp_dtype)
-    if not args.neg_prompt.strip():
-        ctx_both[1].zero_()
 
     if args.low_vram:
         del te, qwen, tokenizer

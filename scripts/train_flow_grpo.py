@@ -323,7 +323,6 @@ def run_val_grid(
     toks = tokenizer(VAL_PROMPTS + [""] * n, padding=True, truncation=True, max_length=max_txt_len, return_tensors="pt")
     with torch.amp.autocast("cuda", dtype=amp_dtype):
         ctx_both = te(toks["input_ids"].to(device), toks["attention_mask"].to(device)).to(amp_dtype)
-    ctx_both[n:].zero_()
 
     pos_32 = make_axial_pos(32, 32, dtype=amp_dtype, device=device).unsqueeze(0).expand(2 * n, -1, -1)
     lar = torch.zeros((2 * n, 1), device=device, dtype=torch.float32)
@@ -444,7 +443,6 @@ def main():
         toks = tokenizer(caps + [""] * p_per_gpu, padding=True, truncation=True, max_length=args.max_txt_len, return_tensors="pt")
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype):
             ctx_u = te(toks["input_ids"].to(device), toks["attention_mask"].to(device)).to(amp_dtype)
-        ctx_u[p_per_gpu:].zero_()
         ctx_pos_g = ctx_u[:p_per_gpu].repeat_interleave(G, dim=0)  # [B_roll, T_txt, 3072]
         ctx_neg_g = ctx_u[p_per_gpu:].repeat_interleave(G, dim=0)
         ctx_both_roll = torch.cat([ctx_pos_g, ctx_neg_g], dim=0)   # [2*B_roll, T_txt, 3072]
