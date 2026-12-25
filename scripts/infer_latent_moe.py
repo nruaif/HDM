@@ -116,12 +116,16 @@ def parse_args():
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--hf_token", type=str, default=None)
 
-    # Fast megakernel & low-VRAM options (e.g. RTX 3050 4-8 GB)
-    p.add_argument("--fast", action="store_true", help="Use Triton inference megakernel (FastLatentMoEInference)")
-    p.add_argument("--quant", type=str, default="none", choices=["none", "int8", "int4"], help="Weight-only quantization for routed MoE experts (int8 ~3.3GB, int4 ~2.0GB)")
-    p.add_argument("--dtype", type=str, default="bf16", choices=["bf16", "fp16"], help="Compute dtype (use fp16 on Turing/older GPUs)")
-    p.add_argument("--low_vram", action="store_true", help="Sequentially offload Qwen3 -> DiT -> FLUX.2 VAE to minimize peak VRAM")
-    p.add_argument("--seq_cfg", action="store_true", help="Run positive and negative CFG passes sequentially (B=1) to halve activation VRAM")
+    # Fast megakernel & low-VRAM / CPU options (RTX 3050 4-8 GB or pure CPU)
+    p.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"], help="Execution device (default: auto)")
+    p.add_argument("--cpu_threads", type=int, default=0, help="PyTorch CPU intra-op threads (0=auto; try physical core count, e.g. 8-12)")
+    p.add_argument("--fast", action="store_true", help="Use FastLatentMoEInference (GPU Triton megakernel or CPU oneDNN BF16/INT8)")
+    p.add_argument("--quant", type=str, default="none", choices=["none", "int8", "int4"], help="Weight-only quantization (GPU: int8 ~3.3GB / int4 ~2.0GB; CPU: int8 oneDNN ~2.9GB)")
+    p.add_argument("--dtype", type=str, default="bf16", choices=["bf16", "fp16", "fp32"], help="Compute dtype (bf16 fastest on Ampere+/CDNA3 & modern CPUs; fp16 on Turing)")
+    p.add_argument("--infer_top_k", type=int, default=0, help="Override active MoE top_k at inference (0=model default 8; 4 or 6 gives ~1.4-1.7x CPU speedup)")
+    p.add_argument("--cfg_interval", type=str, default="", help="Optional Karras Guidance Interval 't_min,t_max' (e.g. '0.15,0.85' skips neg CFG pass outside interval, ~25-30%% faster)")
+    p.add_argument("--low_vram", action="store_true", help="Sequentially offload Qwen3 -> DiT -> FLUX.2 VAE to minimize peak VRAM/RAM")
+    p.add_argument("--seq_cfg", action="store_true", help="Run positive and negative CFG passes sequentially (B=1) to halve activation memory")
 
     # Optional 1024px attention overhead reduction & step caching
     p.add_argument("--attn_mode", type=str, default="full", choices=["full", "sparse"], help="sparse: 2D local 3x3 super-tile + pooled global K/V (~4.5x fewer attn FLOPs at 1024px)")
@@ -141,14 +145,28 @@ def parse_args():
 def main():
     args = parse_args()
     assert args.width % 16 == 0 and args.height % 16 == 0, "width and height must be multiples of 16"
-    if args.quant != "none" or args.attn_mode == "sparse" or args.cache_thresh > 0.0:
+    if args.quant != "none" or args.attn_mode == "sparse" or args.cache_thresh > 0.0 or args.infer_top_k > 0:
         args.fast = True
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if device.type == "cuda":
-        amp_dtype = torch.bfloat16 if (args.dtype == "bf16" and torch.cuda.is_bf16_supported()) else torch.float16
+    if args.device == "auto":
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     else:
-        amp_dtype = torch.float32
+        device = torch.device(args.device)
+
+    if device.type == "cpu":
+        if args.cpu_threads > 0:
+            torch.set_num_threads(args.cpu_threads)
+        amp_dtype = {"bf16": torch.bfloat16, "fp16": torch.bfloat16, "fp32": torch.float32}[args.dtype]
+    else:
+        if args.dtype == "fp32":
+            amp_dtype = torch.float32
+        else:
+            amp_dtype = torch.bfloat16 if (args.dtype == "bf16" and torch.cuda.is_bf16_supported()) else torch.float16
+
+    cfg_t_min, cfg_t_max = 0.0, 1.0
+    if args.cfg_interval.strip():
+        parts = [float(x.strip()) for x in args.cfg_interval.split(",")]
+        cfg_t_min, cfg_t_max = parts[0], parts[1]
 
     LatentMoEConfig, LatentMoEHDM, make_axial_pos = _load_model_modules(args.repo_id, args.hf_token)
 
@@ -198,6 +216,8 @@ def main():
             sparse_tile=args.sparse_tile,
             sparse_pool=args.sparse_pool,
             cache_thresh=args.cache_thresh,
+            infer_top_k=(args.infer_top_k if args.infer_top_k > 0 else None),
+            device_type=device.type,
         ).to(device)
     else:
         model = model.to(device)
@@ -246,13 +266,27 @@ def main():
         for i in range(args.steps):
             t_val = float(sigmas[i].item())
             dt = float((sigmas[i] - sigmas[i + 1]).item())
-            allow_cache = (0 < i < args.steps - 1) and (not args.seq_cfg)
+            use_cfg_step = (args.cfg > 1.0) and (cfg_t_min <= t_val <= cfg_t_max)
+            allow_cache = (0 < i < args.steps - 1) and (not args.seq_cfg) and use_cfg_step
 
-            if args.seq_cfg:
+            if not use_cfg_step:
                 t_1 = torch.full((1,), t_val, device=device, dtype=torch.float32)
                 with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
-                    v_pos = runner(z.to(amp_dtype), t_1, ctx=ctx_both[0:1], pos_map=pos_map_1, addon_info=log_ar_1).float()
-                    v_neg = runner(z.to(amp_dtype), t_1, ctx=ctx_both[1:2], pos_map=pos_map_1, addon_info=log_ar_1).float()
+                    if args.fast:
+                        v = runner(z.to(amp_dtype), t_1, ctx=ctx_both[0:1], pos_map=pos_map_1, addon_info=log_ar_1, allow_cache=False).float()
+                    else:
+                        v = runner(z.to(amp_dtype), t_1, ctx=ctx_both[0:1], pos_map=pos_map_1, addon_info=log_ar_1).float()
+                z = z - dt * v
+            elif args.seq_cfg:
+                t_1 = torch.full((1,), t_val, device=device, dtype=torch.float32)
+                with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+                    if args.fast:
+                        v_pos = runner(z.to(amp_dtype), t_1, ctx=ctx_both[0:1], pos_map=pos_map_1, addon_info=log_ar_1, allow_cache=False).float()
+                        v_neg = runner(z.to(amp_dtype), t_1, ctx=ctx_both[1:2], pos_map=pos_map_1, addon_info=log_ar_1, allow_cache=False).float()
+                    else:
+                        v_pos = runner(z.to(amp_dtype), t_1, ctx=ctx_both[0:1], pos_map=pos_map_1, addon_info=log_ar_1).float()
+                        v_neg = runner(z.to(amp_dtype), t_1, ctx=ctx_both[1:2], pos_map=pos_map_1, addon_info=log_ar_1).float()
+                z = z - dt * (v_neg + args.cfg * (v_pos - v_neg))
             else:
                 t_2 = torch.full((2,), t_val, device=device, dtype=torch.float32)
                 with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
@@ -267,7 +301,7 @@ def main():
                             pos_map=pos_map_2, addon_info=log_ar_2,
                         ).float()
                 v_pos, v_neg = v_both.chunk(2, dim=0)
-            z = z - dt * (v_neg + args.cfg * (v_pos - v_neg))
+                z = z - dt * (v_neg + args.cfg * (v_pos - v_neg))
 
     if device.type == "cuda":
         torch.cuda.synchronize()

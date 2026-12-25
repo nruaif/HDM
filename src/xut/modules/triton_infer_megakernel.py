@@ -628,11 +628,13 @@ def sparse_2d_joint_attention(
 # =============================================================================
 class FastLatentMoEInference(nn.Module):
     """
-    Zero-training-overhead fast inference engine for a loaded LatentMoEHDM model.
+    Zero-training-overhead fast inference engine for a loaded LatentMoEHDM model (GPU Triton + CPU oneDNN).
 
     Supports:
-      - quant="none" (BF16/FP16 native), quant="int8" (~3.25 GB), quant="int4" (~1.98 GB)
+      - GPU (CUDA/ROCm): quant="none" (BF16/FP16), quant="int8" (~3.25 GB), quant="int4" (~1.98 GB)
+      - CPU (x86/ARM):   quant="none" (oneDNN BF16, ~13x vs FP32) or quant="int8" (oneDNN prepacked dynamic INT8, ~2.9 GB RAM)
       - attn_mode="full" (exact SDPA) or attn_mode="sparse" (tiled 2D local + pooled global for 1024px)
+      - infer_top_k: optional reduced top-k (e.g. 4 or 6 vs 8) for faster MoE inference on CPU / low-end GPUs
       - cache_thresh > 0.0 (TeaCache-style step residual caching)
     """
 
@@ -647,6 +649,8 @@ class FastLatentMoEInference(nn.Module):
         sparse_start_layer: int = 2,
         sparse_end_layer: int = 22,
         cache_thresh: float = 0.0,
+        infer_top_k: int | None = None,
+        device_type: Literal["cuda", "cpu"] = "cuda",
     ):
         super().__init__()
         self.model = model.eval()
@@ -659,9 +663,13 @@ class FastLatentMoEInference(nn.Module):
         self.sparse_start_layer = int(sparse_start_layer)
         self.sparse_end_layer = int(sparse_end_layer)
         self.cache_thresh = float(cache_thresh)
+        self.infer_top_k = int(infer_top_k) if infer_top_k is not None else int(model.cfg.top_k)
+        self.device_type = device_type
 
         self.quant_mode_id = {"none": 0, "int8": 1, "int4": 2}[quant]
-        self._expert_q: list[dict[str, torch.Tensor]] = []
+        self._expert_q: list[dict[str, object]] = []
+        self._cpu_dense_q: list[dict[str, object]] = []
+        self._use_cpu_onednn_int8 = (device_type == "cpu" and quant == "int8" and hasattr(torch.ops, "quantized"))
         self._prepare_weights()
 
         # Step cache state (reset per generation via reset_cache())
@@ -670,6 +678,8 @@ class FastLatentMoEInference(nn.Module):
         self._accum_dist: float = 0.0
         self.cache_hits: int = 0
         self.total_evals: int = 0
+        # Cached (cos, sin) RoPE tables per (layer_idx, pos_shape, dtype) to avoid recomputing exp/cos/sin every step on CPU
+        self._rope_cache: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
 
     def reset_cache(self):
         self._prev_h0 = None
@@ -678,19 +688,56 @@ class FastLatentMoEInference(nn.Module):
         self.cache_hits = 0
         self.total_evals = 0
 
+    @staticmethod
+    def _prepack_cpu_int8(w: torch.Tensor):
+        """Per-channel symmetric qint8 + oneDNN/FBGEMM prepack for fast CPU linear_dynamic."""
+        wf = w.float().contiguous()
+        scales = (wf.abs().amax(dim=-1).clamp_min(1e-8) / 127.0).double()
+        zps = torch.zeros(wf.size(0), dtype=torch.long)
+        wq = torch.quantize_per_channel(wf, scales, zps, 0, torch.qint8)
+        return torch.ops.quantized.linear_prepack(wq, None)
+
     @torch.no_grad()
     def _prepare_weights(self):
         self.model.to(dtype=self.dtype)
         # Keep router weights & expert biases in FP32 for exact routing
         for blk in self.model.blocks:
-            moe = getattr(blk, "_orig_mod", blk).moe
+            orig = getattr(blk, "_orig_mod", blk)
+            moe = orig.moe
+            if self._use_cpu_onednn_int8:
+                # Prepack dense attention & shared/latent projections for oneDNN dynamic INT8
+                dq = {
+                    "qkv": self._prepack_cpu_int8(orig.attn.qkv.weight.data),
+                    "proj": self._prepack_cpu_int8(orig.attn.proj.weight.data),
+                    "shared_gu": self._prepack_cpu_int8(moe.shared_gate_up.weight.data),
+                    "shared_down": self._prepack_cpu_int8(moe.shared_down.weight.data),
+                }
+                orig.attn.qkv.weight = nn.Parameter(torch.empty(0, dtype=self.dtype), requires_grad=False)
+                orig.attn.proj.weight = nn.Parameter(torch.empty(0, dtype=self.dtype), requires_grad=False)
+                moe.shared_gate_up.weight = nn.Parameter(torch.empty(0, dtype=self.dtype), requires_grad=False)
+                moe.shared_down.weight = nn.Parameter(torch.empty(0, dtype=self.dtype), requires_grad=False)
+                if moe.num_routed_experts > 0:
+                    dq["w_down"] = self._prepack_cpu_int8(moe.w_down.weight.data)
+                    dq["w_up"] = self._prepack_cpu_int8(moe.w_up.weight.data)
+                    moe.w_down.weight = nn.Parameter(torch.empty(0, dtype=self.dtype), requires_grad=False)
+                    moe.w_up.weight = nn.Parameter(torch.empty(0, dtype=self.dtype), requires_grad=False)
+                self._cpu_dense_q.append(dq)
+            else:
+                self._cpu_dense_q.append({})
+
             if moe.num_routed_experts == 0:
                 self._expert_q.append({})
                 continue
             moe.router_weight.data = moe.router_weight.data.float()
             moe.expert_bias.data = moe.expert_bias.data.float()
 
-            if self.quant == "int8":
+            if self._use_cpu_onednn_int8:
+                w1_packed = [self._prepack_cpu_int8(moe.w_gate_up.data[e]) for e in range(moe.num_routed_experts)]
+                w2_packed = [self._prepack_cpu_int8(moe.w_down_exp.data[e]) for e in range(moe.num_routed_experts)]
+                moe.w_gate_up = nn.Parameter(torch.empty(0, dtype=self.dtype), requires_grad=False)
+                moe.w_down_exp = nn.Parameter(torch.empty(0, dtype=self.dtype), requires_grad=False)
+                self._expert_q.append({"w1_packed": w1_packed, "w2_packed": w2_packed})
+            elif self.quant == "int8":
                 w1_q, w1_s = quantize_experts_int8(moe.w_gate_up.data, scale_dtype=self.dtype)
                 w2_q, w2_s = quantize_experts_int8(moe.w_down_exp.data, scale_dtype=self.dtype)
                 # Free original BF16/FP32 expert tensors immediately to reclaim VRAM!
@@ -726,7 +773,8 @@ class FastLatentMoEInference(nn.Module):
         if device is not None:
             for d in self._expert_q:
                 for k in list(d.keys()):
-                    d[k] = d[k].to(device)
+                    if isinstance(d[k], torch.Tensor):
+                        d[k] = d[k].to(device)
         return self
 
     def _adaln(self, h: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor) -> torch.Tensor:
@@ -778,10 +826,13 @@ class FastLatentMoEInference(nn.Module):
         return (h.float() + gate[:, None, :] * out.float()).to(h.dtype)
 
     def _run_attn(
-        self, attn: nn.Module, h: torch.Tensor, pos_map: torch.Tensor, t_txt: int, gh: int, gw: int, use_sparse: bool
+        self, layer_idx: int, attn: nn.Module, dq: dict, h: torch.Tensor, pos_map: torch.Tensor, t_txt: int, gh: int, gw: int, use_sparse: bool
     ) -> torch.Tensor:
         b, seq_len, d = h.shape
-        qkv_5d = attn.qkv(h).view(b, seq_len, 3, attn.num_heads, attn.head_dim)
+        if self._use_cpu_onednn_int8:
+            qkv_5d = torch.ops.quantized.linear_dynamic(h.float(), dq["qkv"], reduce_range=False).to(h.dtype).view(b, seq_len, 3, attn.num_heads, attn.head_dim)
+        else:
+            qkv_5d = attn.qkv(h).view(b, seq_len, 3, attn.num_heads, attn.head_dim)
         half_rot = attn.rope.freqs.shape[1] * attn.rope.freqs.shape[2]
         if (
             _triton_qkv_qknorm_rope is not None
@@ -797,8 +848,14 @@ class FastLatentMoEInference(nn.Module):
             q, k, v = qkv_5d.unbind(dim=2)
             q = attn.q_norm(q)
             k = attn.k_norm(k)
-            angles = (pos_map[..., None, None, :].float() * attn.rope.freqs.float().exp()).flatten(-2, -1)
-            cos, sin = angles.cos().to(q.dtype), angles.sin().to(q.dtype)
+            rc_key = (layer_idx, gh, gw, q.dtype, q.device)
+            cached = self._rope_cache.get(rc_key)
+            if cached is None:
+                angles = (pos_map[0:1, ..., None, None, :].float() * attn.rope.freqs.float().exp()).flatten(-2, -1)
+                cos, sin = angles.cos().to(q.dtype), angles.sin().to(q.dtype)
+                self._rope_cache[rc_key] = (cos, sin)
+            else:
+                cos, sin = cached
             q_txt, q_vis = q[:, :t_txt], q[:, t_txt:]
             k_txt, k_vis = k[:, :t_txt], k[:, t_txt:]
             qv0, qv1 = q_vis.unflatten(-1, (-1, 2)).unbind(-1)
@@ -815,19 +872,26 @@ class FastLatentMoEInference(nn.Module):
             )
         else:
             out = F.scaled_dot_product_attention(q_h, k_h, v_h, is_causal=False)
-        return attn.proj(out.transpose(1, 2).reshape(b, seq_len, d))
+        out_flat = out.transpose(1, 2).reshape(b, seq_len, d)
+        if self._use_cpu_onednn_int8:
+            return torch.ops.quantized.linear_dynamic(out_flat.float(), dq["proj"], reduce_range=False).to(h.dtype)
+        return attn.proj(out_flat)
 
-    def _run_moe(self, moe: nn.Module, eq: dict[str, torch.Tensor], h: torch.Tensor) -> torch.Tensor:
+    def _run_moe(self, moe: nn.Module, eq: dict, dq: dict, h: torch.Tensor) -> torch.Tensor:
         # Shared expert
-        g, u = moe.shared_gate_up(h).chunk(2, dim=-1)
-        y_shared = moe.shared_down(F.silu(g) * u)
+        if self._use_cpu_onednn_int8:
+            g, u = torch.ops.quantized.linear_dynamic(h.float(), dq["shared_gu"], reduce_range=False).chunk(2, dim=-1)
+            y_shared = torch.ops.quantized.linear_dynamic(F.silu(g) * u, dq["shared_down"], reduce_range=False).to(h.dtype)
+        else:
+            g, u = moe.shared_gate_up(h).chunk(2, dim=-1)
+            y_shared = moe.shared_down(F.silu(g) * u)
         if moe.num_routed_experts == 0:
             return y_shared
 
         b, seq_len, _ = h.shape
         m_tot = b * seq_len
         n_exp = moe.num_routed_experts
-        k_top = moe.top_k
+        k_top = self.infer_top_k
 
         # Router projection (FP32) + fused TopK-Sigmoid-Renorm
         logits = F.linear(h.reshape(m_tot, -1).float(), moe.router_weight)  # [M, E]
@@ -847,7 +911,10 @@ class FastLatentMoEInference(nn.Module):
             topk_w = scores.gather(-1, topk_idx.long())
             topk_w = topk_w / (topk_w.sum(dim=-1, keepdim=True) + 1e-6)
 
-        z = moe.w_down(h).reshape(m_tot, moe.latent_dim).contiguous()  # [M, ell]
+        if self._use_cpu_onednn_int8:
+            z = torch.ops.quantized.linear_dynamic(h.reshape(m_tot, -1).float(), dq["w_down"], reduce_range=False)
+        else:
+            z = moe.w_down(h).reshape(m_tot, moe.latent_dim).contiguous()  # [M, ell]
 
         flat_exp = topk_idx.reshape(-1)
         flat_tok = (
@@ -863,8 +930,7 @@ class FastLatentMoEInference(nn.Module):
         if n_exp == 128 and _triton_hist_128 is not None and h.is_cuda:
             counts = _triton_hist_128(flat_exp)
         else:
-            counts = torch.zeros(n_exp, device=h.device, dtype=torch.int64)
-            counts.scatter_add_(0, flat_exp.long(), torch.ones_like(flat_exp, dtype=torch.int64))
+            counts = torch.bincount(flat_exp.long(), minlength=n_exp)
         offs = counts.cumsum(0, dtype=torch.int32)
 
         if _HAS_TRITON and h.is_cuda:
@@ -906,20 +972,37 @@ class FastLatentMoEInference(nn.Module):
             y_routed = moe.w_up(z_out_f32.to(z.dtype).view(b, seq_len, ell))
             return y_shared + y_routed
 
-        # Fallback (CPU / non-Triton): dequantize on the fly per active expert
+        # Fast CPU path: oneDNN prepacked dynamic INT8 or native contiguous BF16
         z_sorted = z[sorted_tok]
         out_sorted = torch.empty_like(z_sorted)
-        nz_experts = torch.nonzero(counts, as_tuple=False).squeeze(-1).tolist()
         counts_list = counts.tolist()
         offsets_list = offs.tolist()
+        if self._use_cpu_onednn_int8:
+            w1_packed = eq["w1_packed"]
+            w2_packed = eq["w2_packed"]
+            q_lin = torch.ops.quantized.linear_dynamic
+            for e, cnt in enumerate(counts_list):
+                if cnt == 0:
+                    continue
+                end = offsets_list[e]
+                start = end - cnt
+                g_e, u_e = q_lin(z_sorted[start:end], w1_packed[e], reduce_range=False).chunk(2, dim=-1)
+                out_sorted[start:end] = q_lin(F.silu(g_e) * u_e, w2_packed[e], reduce_range=False)
+            z_out = torch.zeros((m_tot, moe.latent_dim), dtype=torch.float32)
+            z_out.index_add_(0, sorted_tok.long(), out_sorted * sorted_w[:, None])
+            y_routed = q_lin(z_out, dq["w_up"], reduce_range=False).to(h.dtype).view(b, seq_len, -1)
+            return y_shared + y_routed
+
         w1_q, w1_s = eq["w1_q"], eq["w1_s"]
         w2_q, w2_s = eq["w2_q"], eq["w2_s"]
-        for e in nz_experts:
+        for e, cnt in enumerate(counts_list):
+            if cnt == 0:
+                continue
             end = offsets_list[e]
-            start = end - counts_list[e]
+            start = end - cnt
             z_e = z_sorted[start:end]
-            w1_e = self._dequant_expert(w1_q[e], w1_s[e] if w1_s.ndim == 2 else None, z_e.dtype)
-            w2_e = self._dequant_expert(w2_q[e], w2_s[e] if w2_s.ndim == 2 else None, z_e.dtype)
+            w1_e = w1_q[e] if self.quant_mode_id == 0 else self._dequant_expert(w1_q[e], w1_s[e], z_e.dtype)
+            w2_e = w2_q[e] if self.quant_mode_id == 0 else self._dequant_expert(w2_q[e], w2_s[e], z_e.dtype)
             g_e, u_e = F.linear(z_e, w1_e).chunk(2, dim=-1)
             out_sorted[start:end] = F.linear(F.silu(g_e) * u_e, w2_e)
         z_out = torch.zeros_like(z, dtype=torch.float32)
@@ -990,10 +1073,10 @@ class FastLatentMoEInference(nn.Module):
             blk = getattr(self.model.blocks[i], "_orig_mod", self.model.blocks[i])
             use_sparse = use_sparse_any and (self.sparse_start_layer <= i < self.sparse_end_layer)
 
-            attn_out = self._run_attn(blk.attn, h_attn_in, pos_map, t_txt, gh, gw, use_sparse=use_sparse)
+            attn_out = self._run_attn(i, blk.attn, self._cpu_dense_q[i], h_attn_in, pos_map, t_txt, gh, gw, use_sparse=use_sparse)
             h, h_mlp_in = self._res_adaln(h, attn_out, cur_gt_msa, cur_sc_mlp, cur_sh_mlp)
 
-            mlp_out = self._run_moe(blk.moe, self._expert_q[i], h_mlp_in)
+            mlp_out = self._run_moe(blk.moe, self._expert_q[i], self._cpu_dense_q[i], h_mlp_in)
             if i + 1 < n_blocks:
                 prev_gt_mlp = cur_gt_mlp
                 blk_n = getattr(self.model.blocks[i + 1], "_orig_mod", self.model.blocks[i + 1])

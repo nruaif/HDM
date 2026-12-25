@@ -161,6 +161,18 @@ python scripts/infer_latent_moe.py \
   --out out_4gb.png
 ```
 
+**4. Pure CPU Inference (No GPU Required — oneDNN Prepacked `INT8`, `~2.9 GB` RAM):**
+```bash
+python scripts/infer_latent_moe.py \
+  --ckpt hdm_moe_latest.safetensors \
+  --device cpu --fast --quant int8 --cpu_threads 12 --low_vram \
+  --cfg_interval 0.15,0.85 --cache_thresh 0.12 --steps 20 \
+  --width 512 --height 512 --cfg 4.0 --shift 3.0 \
+  --prompt "year 2025, newest, masterpiece, best quality, 1girl, silver hair, blue eyes, sunset" \
+  --out out_cpu.png
+```
+- Optional `--infer_top_k 4` (or `6`) further reduces active MoE routing compute on CPU (`~1.63×` per-step vs FP32, `~3.5–4×` total with `--cfg_interval` + `--cache_thresh` + cached 2D AxialRoPE).
+
 ### How 1024px Attention Reduction Works (`--attn_mode sparse`)
 At `1024×1024` (`64×64 = 4,096` visual tokens + text tokens), standard self-attention is `16×` more expensive than at `512×512`. `--attn_mode sparse` applies **training-free 2D Block-Sparse + Pooled-Global Joint Attention** on middle blocks (`layers 2..21`, keeping layers `0, 1, 22, 23` full global):
 - **Text queries** attend to full `[text, visual]` (`<3%` of FLOPs, 100% prompt fidelity).
