@@ -227,25 +227,125 @@ def format_danbooru_as_anima_prompt(
     return ", ".join(sections)
 
 
+_META_RECENCY = frozenset({"newest", "recent", "mid", "early", "old"})
+_META_QUALITY = frozenset({"masterpiece", "best quality", "good quality", "normal quality", "low quality", "worst quality", "highres"})
+_META_RATING = frozenset({"safe", "sensitive", "nsfw", "explicit", "general", "questionable"})
+
+_FAD_CACHE: dict[str, dict] = {}
+
+
+def load_fad_stats(path: str | Path | None) -> dict | None:
+    if not path:
+        return None
+    key = str(path)
+    if key not in _FAD_CACHE:
+        p = Path(path)
+        if not p.is_file():
+            return None
+        _FAD_CACHE[key] = torch.load(str(p), map_location="cpu", weights_only=False)
+    return _FAD_CACHE[key]
+
+
 def normalize_anima_caption(
     raw: str,
     tag_shuffle: bool = True,
     tag_dropout: float = 0.1,
     required_tag: str | None = None,
+    fad_stats: dict | None = None,
+    fad_p_min: float = 0.05,
+    fad_p_max: float = 0.78,
+    fad_alpha: float = 10.0,
+    fad_center: float = 0.35,
+    short_prompt_prob: float = 0.15,
 ) -> str:
     tags = [t.strip() for t in raw.split(",") if t.strip()]
     clean = [t[1:] if t.startswith("@") else t for t in tags]
     if required_tag and required_tag not in clean:
         clean.append(required_tag)
-    if tag_shuffle and len(clean) > 2:
-        head, tail = clean[:2], clean[2:]
+
+    if fad_stats is None:
+        if tag_shuffle and len(clean) > 2:
+            head, tail = clean[:2], clean[2:]
+            random.shuffle(tail)
+            clean = head + tail
+        if tag_dropout > 0.0 and len(clean) > 3:
+            kept = [t for t in clean if (t == required_tag) or (random.random() > tag_dropout)]
+            if kept:
+                clean = kept
+        return ", ".join(clean)
+
+    # Frequency-Aware Dropout (FAD, arXiv:2603.27199v1) + Category-Aware Metadata Dropout + Short-Prompt Exposure
+    char_set = fad_stats["char_tags"]
+    artist_set = fad_stats["artist_tags"]
+    copy_set = fad_stats["copy_tags"]
+    char_cooc = fad_stats["char_cooc"]
+    global_freq = fad_stats["global_freq"]
+
+    meta_year, meta_qual, meta_rat = [], [], []
+    chars, copies, artists, generals = [], [], [], []
+    for t in clean:
+        if t.startswith("year ") or t in _META_RECENCY:
+            meta_year.append(t)
+        elif t in _META_QUALITY:
+            meta_qual.append(t)
+        elif t in _META_RATING:
+            meta_rat.append(t)
+        elif t in char_set:
+            chars.append(t)
+        elif t in copy_set:
+            copies.append(t)
+        elif t in artist_set:
+            artists.append(t)
+        else:
+            generals.append(t)
+
+    # 1. Whole-group metadata dropout (prevents over-reliance on boilerplate metadata)
+    if meta_year and random.random() < 0.25:
+        meta_year = []
+    if meta_qual and random.random() < 0.15:
+        meta_qual = []
+    if meta_rat and random.random() < 0.25:
+        meta_rat = []
+    if copies and random.random() < 0.20:
+        copies = []
+    if artists and random.random() < 0.25:
+        artists = []
+
+    # 2. Protect character triggers (95% keep) so identities bind directly to trigger tags
+    if chars:
+        kept_chars = [c for c in chars if (c == required_tag) or (random.random() > 0.05)]
+        chars = kept_chars if kept_chars else chars[:1]
+
+    # 3. FAD sigmoid dropout on general tags based on max(P(w | char), P_global(w))
+    active_coocs = [char_cooc[c] for c in chars if c in char_cooc]
+    dp = fad_p_max - fad_p_min
+    kept_gen = []
+    for w in generals:
+        if w == required_tag:
+            kept_gen.append(w)
+            continue
+        r_eff = global_freq.get(w, 0.0)
+        for co in active_coocs:
+            rc = co.get(w, 0.0)
+            if rc > r_eff:
+                r_eff = rc
+        p_drop = fad_p_min + dp / (1.0 + math.exp(-fad_alpha * (r_eff - fad_center)))
+        if random.random() > p_drop:
+            kept_gen.append(w)
+
+    # 4. Short-prompt exposure (15%): cap general tags to 2..6 so short user prompts are in-distribution
+    if len(kept_gen) > 6 and random.random() < short_prompt_prob:
+        random.shuffle(kept_gen)
+        kept_gen = kept_gen[: random.randint(2, 6)]
+    elif tag_shuffle and len(kept_gen) > 1:
+        random.shuffle(kept_gen)
+
+    # 5. Order: 50% structured Anima section order, 50% shuffled tail after year/recency
+    tail = meta_qual + meta_rat + chars + copies + artists + kept_gen
+    if tag_shuffle and len(tail) > 1 and random.random() < 0.5:
         random.shuffle(tail)
-        clean = head + tail
-    if tag_dropout > 0.0 and len(clean) > 3:
-        kept = [t for t in clean if (t == required_tag) or (random.random() > tag_dropout)]
-        if kept:
-            clean = kept
-    return ", ".join(clean)
+    out = meta_year + tail
+    return ", ".join(out) if out else ", ".join(clean[:4])
 
 
 class CompactDanbooruIndex:

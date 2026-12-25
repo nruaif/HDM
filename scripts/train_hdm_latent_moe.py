@@ -59,6 +59,7 @@ from xut.train_helpers import (  # noqa: E402
     cleanup_cached_tar,
     download_tar_xet,
     list_danbooru_shards,
+    load_fad_stats,
     load_val_prompts,
     normalize_anima_caption,
     parse_te_layers,
@@ -140,6 +141,7 @@ def parse_args():
     p.add_argument("--pf_inner_steps", type=int, default=4, help="Inner refinement steps per outer step for Dual-Loop sampler")
     p.add_argument("--cfg_drop_prob", type=float, default=0.1)
     p.add_argument("--tag_dropout", type=float, default=0.1)
+    p.add_argument("--fad_stats_path", type=str, default="", help="Optional path to Danbooru FAD co-occurrence stats (.pt) for Frequency-Aware Dropout (arXiv:2603.27199)")
     p.add_argument("--ema_decay", type=float, default=0.9999)
     p.add_argument("--ema_start_step", type=int, default=1000)
     p.add_argument("--num_workers", type=int, default=4)
@@ -534,6 +536,7 @@ class StreamingDanbooruDataset(IterableDataset):
         rating_filter: str = "",
         hf_token: str | None = None,
         seed: int = 42,
+        fad_stats_path: str = "",
     ):
         super().__init__()
         self.danbooru_repo = danbooru_repo
@@ -546,6 +549,7 @@ class StreamingDanbooruDataset(IterableDataset):
         self.rating_filter = rating_filter
         self.hf_token = hf_token
         self.seed = int(seed)
+        self.fad_stats_path = fad_stats_path
         self.shards = list_danbooru_shards(danbooru_repo, hf_token=hf_token)
         if not self.shards:
             raise FileNotFoundError(f"No shards found in {danbooru_repo}!")
@@ -568,6 +572,7 @@ class StreamingDanbooruDataset(IterableDataset):
             min_year=self.min_year,
             hf_token=self.hf_token,
         )
+        fad_stats = load_fad_stats(self.fad_stats_path) if self.fad_stats_path else None
         img_exts = (".jpg", ".jpeg", ".png", ".webp")
 
         while True:
@@ -609,7 +614,7 @@ class StreamingDanbooruDataset(IterableDataset):
                     except Exception:
                         continue
                     cap = "" if rng.random() < self.cfg_drop_prob else normalize_anima_caption(
-                        raw_cap, tag_shuffle=True, tag_dropout=self.tag_dropout
+                        raw_cap, tag_shuffle=True, tag_dropout=self.tag_dropout, fad_stats=fad_stats
                     )
                     yield u8_crop, pos_map, float(log_ar), cap
                 del entries
@@ -1211,6 +1216,7 @@ def main():
                 rating_filter=args.rating_filter,
                 hf_token=hf_token,
                 seed=args.seed + start_step,
+                fad_stats_path=args.fad_stats_path,
             )
     else:
         if not args.cache_dir:
