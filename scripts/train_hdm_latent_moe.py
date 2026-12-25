@@ -479,9 +479,11 @@ class PrecachedFlux2Dataset(IterableDataset):
         total_workers = world * nw
         rng = random.Random(self.seed + global_wid * 10007)
 
+        epoch = 0
         while True:
             shard_list = list(self.shards)
-            rng.shuffle(shard_list)
+            random.Random(self.seed + epoch).shuffle(shard_list)
+            epoch += 1
             my_shards = shard_list[global_wid::total_workers] if len(shard_list) >= total_workers else shard_list
             for st_path in my_shards:
                 meta_path = st_path.with_suffix(".meta.json")
@@ -575,9 +577,11 @@ class StreamingDanbooruDataset(IterableDataset):
         fad_stats = load_fad_stats(self.fad_stats_path) if self.fad_stats_path else None
         img_exts = (".jpg", ".jpeg", ".png", ".webp")
 
+        epoch = 0
         while True:
             shard_list = list(self.shards)
-            rng.shuffle(shard_list)
+            random.Random(self.seed + epoch).shuffle(shard_list)
+            epoch += 1
             my_shards = shard_list[global_wid::total_workers] if len(shard_list) >= total_workers else shard_list
             for rel_shard in my_shards:
                 local_tar = None
@@ -658,9 +662,11 @@ class StreamingWdsDataset(IterableDataset):
         rng = random.Random(self.seed + global_wid * 10007)
         img_exts = (".jpg", ".jpeg", ".png", ".webp")
 
+        epoch = 0
         while True:
             shard_list = list(self.shards)
-            rng.shuffle(shard_list)
+            random.Random(self.seed + epoch).shuffle(shard_list)
+            epoch += 1
             my_shards = shard_list[global_wid::total_workers] if len(shard_list) >= total_workers else shard_list
             for rel_shard in my_shards:
                 local_tar = None
