@@ -76,6 +76,7 @@ def parse_args():
     p.add_argument("--stream_wds_repo", type=str, default="", help="Stream WebDataset tar shards (image + .txt) from HF dataset repo, e.g. Shio-Koube/Anima-gen (mixes with Danbooru if --stream_danbooru is also set)")
     p.add_argument("--wds_mix_prob", type=float, default=0.20, help="Sampling probability for --stream_wds_repo when mixed with --stream_danbooru (default 0.20)")
     p.add_argument("--wds_required_tag", type=str, default="", help="Optional required tag always appended/kept on --stream_wds_repo captions (e.g. anima_generated)")
+    p.add_argument("--dual_split_datasets", action="store_true", help="With --dual_schedule + --stream_danbooru + --stream_wds_repo: feed --stream_wds_repo into heavy-noise K_high microbatches and --danbooru_repo into normal-noise K microbatches")
     p.add_argument("--danbooru_repo", type=str, default="nyanko-devs/danbooru2026")
     p.add_argument("--danbooru_index_dir", type=str, default="/tmp/danbooru2026_tag_vocab_index")
     p.add_argument("--min_score", type=int, default=-999999)
@@ -1272,6 +1273,7 @@ def main():
     vae_enc = None
     bn_mean = None
     bn_std = None
+    dataset_high = None
     if args.stream_danbooru or args.stream_wds_repo:
         if args.stream_danbooru:
             if rank == 0:
@@ -1322,14 +1324,25 @@ def main():
                 fad_stats_path=args.fad_stats_path,
                 required_tag=args.wds_required_tag,
             )
-            dataset = MixedStreamingDataset(dan_ds, wds_ds, secondary_prob=args.wds_mix_prob, seed=args.seed + start_step)
-            if rank == 0:
-                print(
-                    f"[data] Mixed streaming: {100.0 * (1.0 - args.wds_mix_prob):.0f}% {args.danbooru_repo} + "
-                    f"{100.0 * args.wds_mix_prob:.0f}% {args.stream_wds_repo} "
-                    f"(required_tag={args.wds_required_tag!r}, {len(wds_ds.shards)} shards)",
-                    flush=True,
-                )
+            if args.dual_split_datasets and args.dual_schedule:
+                dataset = dan_ds
+                dataset_high = wds_ds
+                if rank == 0:
+                    print(
+                        f"[data] Dual-split streaming: heavy-noise (K={args.top_k_high}) <- {args.stream_wds_repo} "
+                        f"(required_tag={args.wds_required_tag!r}, {len(wds_ds.shards)} shards) | "
+                        f"normal-noise (K={args.top_k}) <- {args.danbooru_repo}",
+                        flush=True,
+                    )
+            else:
+                dataset = MixedStreamingDataset(dan_ds, wds_ds, secondary_prob=args.wds_mix_prob, seed=args.seed + start_step)
+                if rank == 0:
+                    print(
+                        f"[data] Mixed streaming: {100.0 * (1.0 - args.wds_mix_prob):.0f}% {args.danbooru_repo} + "
+                        f"{100.0 * args.wds_mix_prob:.0f}% {args.stream_wds_repo} "
+                        f"(required_tag={args.wds_required_tag!r}, {len(wds_ds.shards)} shards)",
+                        flush=True,
+                    )
         elif args.stream_wds_repo:
             dataset = StreamingWdsDataset(
                 args.stream_wds_repo,
@@ -1363,8 +1376,17 @@ def main():
     use_worker_tok = args.txt_bucket_pool <= 1
     pad_mult = 16 if args.txt_bucket_pool > 1 else 0
     active_collate = TokenizingCollator(tokenizer, args.max_txt_len, pad_mult=pad_mult) if use_worker_tok else collate_fn
-    loader = DataLoader(dataset, batch_size=args.batch_size, num_workers=args.num_workers, collate_fn=active_collate, pin_memory=(device.type == "cuda"), persistent_workers=(args.num_workers > 0))
-    data_iter = iter(loader)
+    if dataset_high is not None:
+        nw_lo = max(1, args.num_workers // 2) if args.num_workers > 0 else 0
+        nw_hi = max(1, args.num_workers - nw_lo) if args.num_workers > 0 else 0
+        loader = DataLoader(dataset, batch_size=args.batch_size, num_workers=nw_lo, collate_fn=active_collate, pin_memory=(device.type == "cuda"), persistent_workers=(nw_lo > 0))
+        loader_high = DataLoader(dataset_high, batch_size=args.batch_size, num_workers=nw_hi, collate_fn=active_collate, pin_memory=(device.type == "cuda"), persistent_workers=(nw_hi > 0))
+        data_iter = iter(loader)
+        data_iter_high = iter(loader_high)
+    else:
+        loader = DataLoader(dataset, batch_size=args.batch_size, num_workers=args.num_workers, collate_fn=active_collate, pin_memory=(device.type == "cuda"), persistent_workers=(args.num_workers > 0))
+        data_iter = iter(loader)
+        data_iter_high = None
     val_prompts = load_val_prompts(args.val_prompts_file, num_prompts=args.val_num_prompts)
 
     wandb_run = None
@@ -1404,13 +1426,13 @@ def main():
             flush=True,
         )
 
-    def _next_microbatch(queue: list):
+    def _next_microbatch(queue: list, it):
         if use_worker_tok:
-            return next(data_iter)
+            return next(it)
         if not queue:
             zs_l, pms_l, ars_l, caps_l = [], [], [], []
             for _ in range(args.txt_bucket_pool):
-                zb, pmb, arb, cb = next(data_iter)
+                zb, pmb, arb, cb = next(it)
                 zs_l.append(zb)
                 pms_l.append(pmb)
                 ars_l.append(arb)
@@ -1430,6 +1452,7 @@ def main():
         return queue.pop()
 
     mb_queue: list = []
+    mb_queue_high: list = []
     inv_ga = 1.0 / float(args.grad_accum)
     base_muon_wd = 0.0 if args.edm2_mp else float(args.muon_wd)
 
@@ -1454,7 +1477,8 @@ def main():
             opt.zero_grad(set_to_none=True)
 
         for micro in range(args.grad_accum):
-            batch_item = _next_microbatch(mb_queue)
+            is_high = bool(use_dual and (micro < dual_high_micros) and (not args.patch_forcing))
+            batch_item = _next_microbatch(mb_queue_high, data_iter_high) if (is_high and data_iter_high is not None) else _next_microbatch(mb_queue, data_iter)
             if use_worker_tok:
                 z0, pos_map, log_ar, input_ids, attention_mask, non_empty_idx = batch_item
                 if vae_enc is not None:
@@ -1486,7 +1510,6 @@ def main():
                 log_ar = log_ar.to(device, non_blocking=True)
                 ctx = encode_hdm_text(tokenizer, te, caps, device, amp_dtype, args.max_txt_len, ctx_dim, pad_mult=pad_mult)
 
-            is_high = bool(use_dual and (micro < dual_high_micros) and (not args.patch_forcing))
             cur_k = int(args.top_k_high) if is_high else int(args.top_k)
             cur_ln_mean = float(args.ln_mean_high) if is_high else float(args.ln_mean)
             cur_ln_std = float(args.ln_std_high) if is_high else float(args.ln_std)
