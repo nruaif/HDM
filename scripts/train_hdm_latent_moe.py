@@ -931,56 +931,64 @@ def run_validation(raw_model: LatentMoEHDM, ema_sd, te, tokenizer, val_prompts, 
         if getattr(args, "dual_t_split", 0.0) > 0.0
         else compute_dual_t_split(args.ln_mean, args.ln_std, args.ln_mean_high, args.ln_std_high, p_high=n_high_m / float(args.grad_accum))
     )
+    req_tag = getattr(args, "wds_required_tag", "").strip()
+    variants: list[tuple[str, str, list[str]]] = [("", "val/grid", val_prompts)]
+    if req_tag:
+        variants.append((f"_{req_tag}", f"val/grid_{req_tag}", [f"{p}, {req_tag}" for p in val_prompts]))
+
     dual_msg = f", dual_k={args.top_k_high}->{args.top_k}@t={val_t_split:.3f}" if use_dual_val else ""
-    print(f"[val] Step {step}: generating {len(val_prompts)} images ({args.val_steps} Euler steps, CFG={args.val_cfg}{dual_msg})...", flush=True)
+    var_msg = f", 2 variants (base + {req_tag})" if req_tag else ""
+    print(f"[val] Step {step}: generating {len(val_prompts)} images ({args.val_steps} Euler steps, CFG={args.val_cfg}{dual_msg}{var_msg})...", flush=True)
     t0 = time.time()
     n = len(val_prompts)
-    ctx_both = encode_hdm_text(tokenizer, te, val_prompts + [VAL_NEG_PROMPT] * n, device, amp_dtype, args.max_txt_len, ctx_dim)
     lh = lw = args.crop_lat_size
     pos_map = make_axial_pos(lh, lw, dtype=amp_dtype, device=device).unsqueeze(0).expand(n, -1, -1)
     log_ar = torch.zeros((n, 1), device=device, dtype=torch.float32)
 
     gen = torch.Generator(device=device).manual_seed(args.seed)
-    z = torch.randn((n, 128, lh, lw), device=device, dtype=torch.float32, generator=gen)
+    z_init = torch.randn((n, 128, lh, lw), device=device, dtype=torch.float32, generator=gen)
     s_val = float(args.val_shift)
-    if args.val_sampler == "look_ahead":
-        ctx_pos, ctx_neg = ctx_both.chunk(2, dim=0)
-        z = sample_look_ahead(
-            raw_model, z, ctx_pos, ctx_neg, pos_map, log_ar,
-            steps=max(1, args.val_steps // 2), cfg=args.val_cfg, shift=s_val,
-            percentile=args.pf_percentile, alpha=args.pf_alpha, amp_dtype=amp_dtype,
-        )
-    elif args.val_sampler == "dual_loop":
-        ctx_pos, ctx_neg = ctx_both.chunk(2, dim=0)
-        inner = max(1, int(args.pf_inner_steps))
-        outer = max(1, args.val_steps // inner)
-        z = sample_dual_loop(
-            raw_model, z, ctx_pos, ctx_neg, pos_map, log_ar,
-            outer_steps=outer, inner_steps=inner, cfg=args.val_cfg, shift=s_val,
-            percentile=args.pf_percentile, amp_dtype=amp_dtype,
-        )
-    else:
-        u_grid = torch.linspace(1.0, 0.0, args.val_steps + 1, device=device, dtype=torch.float32)
-        if s_val != 1.0:
-            sigmas = (s_val * u_grid) / (1.0 + (s_val - 1.0) * u_grid)
+
+    z_variants: list[tuple[str, str, torch.Tensor]] = []
+    for suffix, wb_key, prompts_v in variants:
+        ctx_both = encode_hdm_text(tokenizer, te, prompts_v + [VAL_NEG_PROMPT] * n, device, amp_dtype, args.max_txt_len, ctx_dim)
+        z = z_init.clone()
+        if args.val_sampler == "look_ahead":
+            ctx_pos, ctx_neg = ctx_both.chunk(2, dim=0)
+            z = sample_look_ahead(
+                raw_model, z, ctx_pos, ctx_neg, pos_map, log_ar,
+                steps=max(1, args.val_steps // 2), cfg=args.val_cfg, shift=s_val,
+                percentile=args.pf_percentile, alpha=args.pf_alpha, amp_dtype=amp_dtype,
+            )
+        elif args.val_sampler == "dual_loop":
+            ctx_pos, ctx_neg = ctx_both.chunk(2, dim=0)
+            inner = max(1, int(args.pf_inner_steps))
+            outer = max(1, args.val_steps // inner)
+            z = sample_dual_loop(
+                raw_model, z, ctx_pos, ctx_neg, pos_map, log_ar,
+                outer_steps=outer, inner_steps=inner, cfg=args.val_cfg, shift=s_val,
+                percentile=args.pf_percentile, amp_dtype=amp_dtype,
+            )
         else:
-            sigmas = u_grid
-        for i in range(args.val_steps):
-            t_val = float(sigmas[i].item())
-            dt = float((sigmas[i] - sigmas[i + 1]).item())
-            step_k = int(args.top_k_high) if (use_dual_val and t_val >= val_t_split) else int(args.top_k)
-            t_vec = torch.full((2 * n,), t_val, device=device, dtype=torch.float32)
-            with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
-                v_both = raw_model(
-                    z.to(amp_dtype).repeat(2, 1, 1, 1),
-                    t_vec,
-                    ctx=ctx_both,
-                    pos_map=pos_map.repeat(2, 1, 1),
-                    addon_info=log_ar.repeat(2, 1),
-                    top_k=step_k,
-                ).float()
-            v_pos, v_neg = v_both.chunk(2, dim=0)
-            z = z - dt * (v_neg + args.val_cfg * (v_pos - v_neg))
+            u_grid = torch.linspace(1.0, 0.0, args.val_steps + 1, device=device, dtype=torch.float32)
+            sigmas = (s_val * u_grid) / (1.0 + (s_val - 1.0) * u_grid) if s_val != 1.0 else u_grid
+            for i in range(args.val_steps):
+                t_val = float(sigmas[i].item())
+                dt = float((sigmas[i] - sigmas[i + 1]).item())
+                step_k = int(args.top_k_high) if (use_dual_val and t_val >= val_t_split) else int(args.top_k)
+                t_vec = torch.full((2 * n,), t_val, device=device, dtype=torch.float32)
+                with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=(device.type == "cuda")):
+                    v_both = raw_model(
+                        z.to(amp_dtype).repeat(2, 1, 1, 1),
+                        t_vec,
+                        ctx=ctx_both,
+                        pos_map=pos_map.repeat(2, 1, 1),
+                        addon_info=log_ar.repeat(2, 1),
+                        top_k=step_k,
+                    ).float()
+                v_pos, v_neg = v_both.chunk(2, dim=0)
+                z = z - dt * (v_neg + args.val_cfg * (v_pos - v_neg))
+        z_variants.append((suffix, wb_key, z))
 
     if backup_sd is not None:
         raw_model.load_state_dict(backup_sd, strict=False)
@@ -989,31 +997,38 @@ def run_validation(raw_model: LatentMoEHDM, ema_sd, te, tokenizer, val_prompts, 
     vae = AutoencoderKLFlux2.from_pretrained(args.flux2_repo, subfolder="vae", torch_dtype=amp_dtype, token=hf_token).to(device).eval()
     bn_mean = vae.bn.running_mean.to(device=device, dtype=torch.float32).view(1, 128, 1, 1)
     bn_std = torch.sqrt(vae.bn.running_var.to(device=device, dtype=torch.float32).view(1, 128, 1, 1) + float(vae.config.batch_norm_eps))
-    z32 = unpatchify_flux2_latents(z * bn_std + bn_mean).to(amp_dtype)
-    pils = []
-    for i in range(n):
-        dec = (vae.decode(z32[i : i + 1]).sample.float() / 2.0 + 0.5).clamp(0.0, 1.0)
-        pils.append(Image.fromarray((dec[0].permute(1, 2, 0).cpu().numpy() * 255.0).round().astype("uint8")))
-    del vae, bn_mean, bn_std, z32, z
+    val_dir = out_dir / "val"
+    val_dir.mkdir(parents=True, exist_ok=True)
+    wb_imgs = {}
+    saved_paths = []
+    for suffix, wb_key, z in z_variants:
+        z32 = unpatchify_flux2_latents(z * bn_std + bn_mean).to(amp_dtype)
+        pils = []
+        for i in range(n):
+            dec = (vae.decode(z32[i : i + 1]).sample.float() / 2.0 + 0.5).clamp(0.0, 1.0)
+            pils.append(Image.fromarray((dec[0].permute(1, 2, 0).cpu().numpy() * 255.0).round().astype("uint8")))
+        w, h = pils[0].size
+        cols = 4
+        rows = math.ceil(len(pils) / cols)
+        grid = Image.new("RGB", (cols * w, rows * h))
+        for i, im in enumerate(pils):
+            r, c = divmod(i, cols)
+            grid.paste(im, (c * w, r * h))
+        gp = val_dir / f"val_step_{step:07d}{suffix}.png"
+        grid.save(gp)
+        saved_paths.append(gp.name)
+        if wandb_run is not None:
+            import wandb
+
+            wb_imgs[wb_key] = wandb.Image(grid, caption=f"step {step}{suffix}")
+
+    del vae, bn_mean, bn_std, z_variants, z_init
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
-    w, h = pils[0].size
-    cols = 4
-    rows = math.ceil(len(pils) / cols)
-    grid = Image.new("RGB", (cols * w, rows * h))
-    for i, im in enumerate(pils):
-        r, c = divmod(i, cols)
-        grid.paste(im, (c * w, r * h))
-    val_dir = out_dir / "val"
-    val_dir.mkdir(parents=True, exist_ok=True)
-    gp = val_dir / f"val_step_{step:07d}.png"
-    grid.save(gp)
-    print(f"[val] Saved {gp} in {time.time() - t0:.1f}s", flush=True)
-    if wandb_run is not None:
-        import wandb
-
-        wandb_run.log({"val/grid": wandb.Image(grid, caption=f"step {step}")}, step=step)
+    print(f"[val] Saved {', '.join(saved_paths)} in {time.time() - t0:.1f}s", flush=True)
+    if wandb_run is not None and wb_imgs:
+        wandb_run.log(wb_imgs, step=step)
     raw_model.train()
 
 
