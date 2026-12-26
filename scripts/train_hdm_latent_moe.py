@@ -73,7 +73,9 @@ def parse_args():
     p = argparse.ArgumentParser(description="Train HDM-LatentMoE-3B-A300M on FLUX.2 precached latents.")
     p.add_argument("--cache_dir", type=str, default="", help="Directory with shard_XXXXX.safetensors + .meta.json (unless --stream_danbooru or --stream_wds_repo)")
     p.add_argument("--stream_danbooru", action="store_true", help="Stream Danbooru2026 tar shards on-the-fly with live FLUX.2 VAE encoding (zero latent disk cache)")
-    p.add_argument("--stream_wds_repo", type=str, default="", help="Stream WebDataset tar shards (image + .txt) from HF dataset repo, e.g. Shio-Koube/Anima-gen")
+    p.add_argument("--stream_wds_repo", type=str, default="", help="Stream WebDataset tar shards (image + .txt) from HF dataset repo, e.g. Shio-Koube/Anima-gen (mixes with Danbooru if --stream_danbooru is also set)")
+    p.add_argument("--wds_mix_prob", type=float, default=0.20, help="Sampling probability for --stream_wds_repo when mixed with --stream_danbooru (default 0.20)")
+    p.add_argument("--wds_required_tag", type=str, default="", help="Optional required tag always appended/kept on --stream_wds_repo captions (e.g. anima_generated)")
     p.add_argument("--danbooru_repo", type=str, default="nyanko-devs/danbooru2026")
     p.add_argument("--danbooru_index_dir", type=str, default="/tmp/danbooru2026_tag_vocab_index")
     p.add_argument("--min_score", type=int, default=-999999)
@@ -642,6 +644,8 @@ class StreamingWdsDataset(IterableDataset):
         cfg_drop_prob: float = 0.1,
         hf_token: str | None = None,
         seed: int = 42,
+        fad_stats_path: str = "",
+        required_tag: str = "",
     ):
         super().__init__()
         from huggingface_hub import HfApi
@@ -650,9 +654,11 @@ class StreamingWdsDataset(IterableDataset):
         self.crop_px = int(crop_lat_size) * 16
         self.tag_dropout = float(tag_dropout)
         self.cfg_drop_prob = float(cfg_drop_prob)
-        self.hf_token = hf_token
+        self.hf_token = hf_token or None
         self.seed = int(seed)
-        self.shards = sorted(f for f in HfApi(token=hf_token).list_repo_files(repo_id, repo_type="dataset") if f.endswith(".tar"))
+        self.fad_stats_path = fad_stats_path
+        self.required_tag = required_tag.strip() or None
+        self.shards = sorted(f for f in HfApi(token=self.hf_token).list_repo_files(repo_id, repo_type="dataset") if f.endswith(".tar"))
         if not self.shards:
             raise FileNotFoundError(f"No .tar shards found in {repo_id}!")
 
@@ -667,6 +673,7 @@ class StreamingWdsDataset(IterableDataset):
         global_wid = rank * nw + wid
         total_workers = world * nw
         rng = random.Random(self.seed + global_wid * 10007)
+        fad_stats = load_fad_stats(self.fad_stats_path) if self.fad_stats_path else None
         img_exts = (".jpg", ".jpeg", ".png", ".webp")
 
         epoch = 0
@@ -715,10 +722,39 @@ class StreamingWdsDataset(IterableDataset):
                     except Exception:
                         continue
                     cap = "" if rng.random() < self.cfg_drop_prob else normalize_anima_caption(
-                        raw_cap, tag_shuffle=True, tag_dropout=self.tag_dropout
+                        raw_cap,
+                        tag_shuffle=True,
+                        tag_dropout=self.tag_dropout,
+                        required_tag=self.required_tag,
+                        fad_stats=fad_stats,
                     )
                     yield u8_crop, pos_map, float(log_ar), cap
                 del entries
+
+
+class MixedStreamingDataset(IterableDataset):
+    """Per-sample probabilistic mix of two infinite IterableDatasets inside each DataLoader worker."""
+
+    def __init__(self, primary: IterableDataset, secondary: IterableDataset, secondary_prob: float = 0.20, seed: int = 42):
+        super().__init__()
+        self.primary = primary
+        self.secondary = secondary
+        self.secondary_prob = float(secondary_prob)
+        self.seed = int(seed)
+
+    def __iter__(self):
+        wi = torch.utils.data.get_worker_info()
+        wid = wi.id if wi is not None else 0
+        rank = dist.get_rank() if dist.is_initialized() else 0
+        rng = random.Random(self.seed + rank * 1009 + wid * 97 + 13)
+        it_p = iter(self.primary)
+        it_s = iter(self.secondary)
+        p_sec = self.secondary_prob
+        while True:
+            if rng.random() < p_sec:
+                yield next(it_s)
+            else:
+                yield next(it_p)
 
 
 def collate_fn(batch):
@@ -1247,7 +1283,39 @@ def main():
             vae_enc.requires_grad_(False)
             bn_mean = vae_enc.bn.running_mean.to(device=device, dtype=torch.float32).view(1, 128, 1, 1)
             bn_std = torch.sqrt(vae_enc.bn.running_var.to(device=device, dtype=torch.float32).view(1, 128, 1, 1) + float(vae_enc.config.batch_norm_eps))
-        if args.stream_wds_repo:
+        if args.stream_danbooru and args.stream_wds_repo:
+            dan_ds = StreamingDanbooruDataset(
+                args.danbooru_repo,
+                args.danbooru_index_dir,
+                crop_lat_size=args.crop_lat_size,
+                tag_dropout=args.tag_dropout,
+                cfg_drop_prob=args.cfg_drop_prob,
+                min_score=args.min_score,
+                min_year=args.min_year,
+                rating_filter=args.rating_filter,
+                hf_token=hf_token,
+                seed=args.seed + start_step,
+                fad_stats_path=args.fad_stats_path,
+            )
+            wds_ds = StreamingWdsDataset(
+                args.stream_wds_repo,
+                crop_lat_size=args.crop_lat_size,
+                tag_dropout=args.tag_dropout,
+                cfg_drop_prob=args.cfg_drop_prob,
+                hf_token=hf_token,
+                seed=args.seed + start_step + 777,
+                fad_stats_path=args.fad_stats_path,
+                required_tag=args.wds_required_tag,
+            )
+            dataset = MixedStreamingDataset(dan_ds, wds_ds, secondary_prob=args.wds_mix_prob, seed=args.seed + start_step)
+            if rank == 0:
+                print(
+                    f"[data] Mixed streaming: {100.0 * (1.0 - args.wds_mix_prob):.0f}% {args.danbooru_repo} + "
+                    f"{100.0 * args.wds_mix_prob:.0f}% {args.stream_wds_repo} "
+                    f"(required_tag={args.wds_required_tag!r}, {len(wds_ds.shards)} shards)",
+                    flush=True,
+                )
+        elif args.stream_wds_repo:
             dataset = StreamingWdsDataset(
                 args.stream_wds_repo,
                 crop_lat_size=args.crop_lat_size,
@@ -1255,6 +1323,8 @@ def main():
                 cfg_drop_prob=args.cfg_drop_prob,
                 hf_token=hf_token,
                 seed=args.seed + start_step,
+                fad_stats_path=args.fad_stats_path,
+                required_tag=args.wds_required_tag,
             )
         else:
             dataset = StreamingDanbooruDataset(

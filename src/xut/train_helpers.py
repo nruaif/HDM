@@ -337,6 +337,8 @@ def normalize_anima_caption(
     if len(kept_gen) > 6 and random.random() < short_prompt_prob:
         random.shuffle(kept_gen)
         kept_gen = kept_gen[: random.randint(2, 6)]
+        if required_tag and required_tag not in kept_gen and required_tag not in chars and required_tag not in artists and required_tag not in copies:
+            kept_gen.append(required_tag)
     elif tag_shuffle and len(kept_gen) > 1:
         random.shuffle(kept_gen)
 
